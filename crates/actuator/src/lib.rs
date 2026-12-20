@@ -56,6 +56,7 @@ impl<A: Actuator> GuardedActuator<A> {
         Self { inner, guard, ctx }
     }
     pub fn dispatch_confirmed(&mut self, a: &Action) -> Result<(), String> {
+        a.validate().map_err(|e| format!("invalid-action:{e}"))?;
         let v = self.guard.check(a, &self.ctx);
         match v.decision {
             Decision::Block => Err(format!(
@@ -69,6 +70,7 @@ impl<A: Actuator> GuardedActuator<A> {
 }
 impl<A: Actuator> Actuator for GuardedActuator<A> {
     fn dispatch(&mut self, a: &Action) -> Result<(), String> {
+        a.validate().map_err(|e| format!("invalid-action:{e}"))?;
         let v = self.guard.check(a, &self.ctx);
         match v.decision {
             Decision::Allow => self.inner.dispatch(a),
@@ -413,6 +415,22 @@ mod t {
         let e = g4.dispatch_confirmed(&Action::click(1.0, 2.0)).unwrap_err();
         assert!(e.starts_with("blocked:secure-field"), "{e}");
         assert!(g4.inner.log.is_empty());
+    }
+    #[test]
+    fn guarded_rejects_invalid_actions() {
+        let guard = Arc::new(Guardrails::default());
+        // NaN coordinate: invalid before guardrails, inner never called (both paths)
+        let mut g =
+            GuardedActuator::new(MockActuator::default(), guard.clone(), ctx("ok", false));
+        let e = g.dispatch(&Action::click(f64::NAN, 0.0)).unwrap_err();
+        assert!(e.starts_with("invalid-action:"), "{e}");
+        assert!(g.inner.log.is_empty());
+        let e = g.dispatch_confirmed(&Action::click(f64::NAN, 0.0)).unwrap_err();
+        assert!(e.starts_with("invalid-action:"), "{e}");
+        assert!(g.inner.log.is_empty());
+        // click missing y likewise
+        let e = g.dispatch(&Action::new(Verb::Click)).unwrap_err();
+        assert!(e.starts_with("invalid-action:"), "{e}");
     }
     #[test]
     fn vk_table() {
