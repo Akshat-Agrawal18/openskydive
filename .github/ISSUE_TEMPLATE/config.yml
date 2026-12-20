@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Discussions
+    url: https://github.com/Akshat-Agrawal18/openskydive/discussions
+    about: Questions, ideas, and show-and-tell that don't fit an issue.
+  - name: Security advisories
+    url: https://github.com/Akshat-Agrawal18/openskydive/security/advisories
+    about: Report vulnerabilities privately — see SECURITY.md. Do not open a public issue for secrets or guardrail bypasses.

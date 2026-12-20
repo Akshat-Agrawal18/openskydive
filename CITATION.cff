@@ -1,0 +1,27 @@
+# This CITATION.cff file was generated with cffinit.
+# Visit https://bit.ly/citation-file-generator to generate yours today!
+
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+authors:
+  - family-names: "Agrawal"
+    given-names: "Akshat"
+title: "open-skydive"
+version: 0.1.0
+date-released: 2026-12-20
+url: "https://github.com/Akshat-Agrawal18/openskydive"
+repository-code: "https://github.com/Akshat-Agrawal18/openskydive"
+license: ["MIT", "Apache-2.0"]
+keywords:
+  - rust
+  - computer-use
+  - gui-automation
+  - ai-agent
+  - accessibility
+abstract: >-
+  Open-source OS computer-use agent in Rust: screen capture and
+  accessibility-tree extraction feeding an API-first LLM brain router
+  (any OpenAI-compatible, Anthropic, or Gemini provider, Ollama
+  fallback), with synchronous guardrails gating every action before
+  dry-run or live input dispatch. Windows-native backends verified;
+  macOS/Linux compile-checked in CI.
