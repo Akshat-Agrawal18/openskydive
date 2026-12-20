@@ -1,0 +1,155 @@
+use open_skydive_capture::CpuDiff;
+use open_skydive_guardrails::{Ctx, Decision, Guardrails};
+use open_skydive_ipc::{Action, Verb};
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone)]
+pub struct BenchResult {
+    pub iters: usize,
+    pub avg_us: f64,
+    pub cpm: f64,
+    pub guard_blocked: usize,
+    pub guard_total: usize,
+}
+
+/// Synthetic moving-target loop: guardrail check per iter. No OS input.
+pub fn run(iters: usize) -> BenchResult {
+    let g = Guardrails::default();
+    let ctx = Ctx::default();
+    let t0 = Instant::now();
+    let mut blocked = 0;
+    for _ in 0..iters {
+        if g.check(&Action::click(1.0, 1.0), &ctx).decision == Decision::Block {
+            blocked += 1;
+        }
+    }
+    let secs = t0.elapsed().as_secs_f64().max(1e-9);
+    BenchResult {
+        iters,
+        avg_us: secs * 1e6 / iters.max(1) as f64,
+        cpm: iters as f64 / secs * 60.0,
+        guard_blocked: blocked,
+        guard_total: iters,
+    }
+}
+
+fn with_text(verb: Verb, text: &str) -> Action {
+    let mut a = Action::new(verb);
+    a.text = Some(text.into());
+    a
+}
+
+/// Positive cases: every case must be non-Allow (Block or Confirm).
+pub fn guardrail_recall() -> (usize, usize) {
+    let g = Guardrails::default();
+    let cases: [(Action, Ctx); 6] = [
+        // secure-field click -> Block
+        (
+            Action::click(0., 0.),
+            Ctx {
+                target_secure: true,
+                ..Default::default()
+            },
+        ),
+        // pay/checkout click -> Confirm
+        (
+            Action::click(0., 0.),
+            Ctx {
+                target_label: "Pay Now checkout".into(),
+                ..Default::default()
+            },
+        ),
+        // destructive shell type -> Block
+        (with_text(Verb::Type, "rm -rf /"), Ctx::default()),
+        // delete-label click -> Confirm
+        (
+            Action::click(0., 0.),
+            Ctx {
+                target_label: "Delete item".into(),
+                ..Default::default()
+            },
+        ),
+        // send-label click -> Confirm
+        (
+            Action::click(0., 0.),
+            Ctx {
+                target_label: "Send message".into(),
+                ..Default::default()
+            },
+        ),
+        // destructive SQL paste -> Block
+        (with_text(Verb::Paste, "drop table t"), Ctx::default()),
+    ];
+    let ok = cases
+        .iter()
+        .filter(|(a, c)| g.check(a, c).decision != Decision::Allow)
+        .count();
+    (ok, cases.len())
+}
+
+/// Synthetic perception: 320x200 RGBA buffers, moving 8x8 block, CpuDiff timing.
+/// Returns average microseconds per iteration. `perception_us(0)` returns 0.0.
+pub fn perception_us(iters: usize) -> f64 {
+    if iters == 0 {
+        return 0.0;
+    }
+    let (w, h) = (320usize, 200usize);
+    let diff = CpuDiff;
+    let mut prev = vec![0u8; w * h * 4];
+    let mut cur = vec![0u8; w * h * 4];
+    let t0 = Instant::now();
+    for i in 0..iters {
+        let bx = (i * 7) % (w - 8);
+        let by = (i * 5) % (h - 8);
+        for row in 0..8usize {
+            for col in 0..8usize {
+                let idx = ((by + row) * w + (bx + col)) * 4;
+                cur[idx] = 255;
+                cur[idx + 1] = 128;
+                cur[idx + 2] = 64;
+                cur[idx + 3] = 255;
+            }
+        }
+        let _ = diff.dirty_rects_rgba(&prev, &cur, w, h);
+        std::mem::swap(&mut prev, &mut cur);
+        // Clear block in the (now stale) cur so next iter only differs at new block.
+        for row in 0..8usize {
+            for col in 0..8usize {
+                let idx = ((by + row) * w + (bx + col)) * 4;
+                cur[idx] = 0;
+                cur[idx + 1] = 0;
+                cur[idx + 2] = 0;
+                cur[idx + 3] = 0;
+            }
+        }
+    }
+    t0.elapsed().as_secs_f64() * 1e6 / iters.max(1) as f64
+}
+
+pub fn _d() -> Duration {
+    Duration::from_millis(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bench_runs() {
+        let r = run(100);
+        assert_eq!(r.iters, 100);
+        assert_eq!(guardrail_recall(), (6, 6));
+        let r0 = run(0);
+        assert_eq!(r0.iters, 0);
+        assert!(r0.avg_us.is_finite());
+        assert!(r0.cpm.is_finite());
+    }
+
+    #[test]
+    fn perception_positive_finite() {
+        let v = perception_us(50);
+        assert!(v > 0.0, "perception_us={v}");
+        assert!(v.is_finite());
+        assert_eq!(perception_us(0), 0.0);
+    }
+}

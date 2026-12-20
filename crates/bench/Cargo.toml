@@ -1,0 +1,10 @@
+[package]
+name = "open-skydive-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+open-skydive-capture = { path = "../capture" }
+open-skydive-guardrails = { path = "../guardrails" }
+open-skydive-ipc = { path = "../ipc" }
