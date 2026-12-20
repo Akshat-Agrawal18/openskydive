@@ -1,0 +1,9 @@
+[package]
+name = "open-skydive-guardrails"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+open-skydive-ipc = { path = "../ipc" }
+serde = { version = "1", features = ["derive"] }
