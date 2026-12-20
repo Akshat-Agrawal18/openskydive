@@ -1,5 +1,19 @@
 # open-skydive
 
+<p align="center">
+  <img src="assets/social-preview.svg" alt="open-skydive — OS computer-use agent in Rust: capture, a11y, brain, guardrails, actuator" width="100%">
+</p>
+
+[![CI](https://github.com/Akshat-Agrawal18/openskydive/actions/workflows/build.yml/badge.svg)](https://github.com/Akshat-Agrawal18/openskydive/actions/workflows/build.yml)
+![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)
+![Rust](https://img.shields.io/badge/rust-stable-orange)
+![Platforms](https://img.shields.io/badge/platforms-Windows%20native%20%C2%B7%20macOS%2FLinux%20CI-lightgrey)
+
+> **OS computer-use agent in Rust** — screen capture + accessibility tree →
+> API-first LLM brain (**any provider**: OpenAI-compatible / Anthropic /
+> Gemini / Ollama fallback) → synchronous guardrails → dry-run or live input.
+> **Dry-run by default**; real `SendInput` only behind explicit `--live`.
+
 Local-first OS computer-use agent skeleton (Rust workspace, 10 crates).
 Windows-native capture / accessibility / actuator / overlay; API-first brain
 that can talk to any provider via environment variables. Dry-run by default —
