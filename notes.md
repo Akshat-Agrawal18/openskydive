@@ -1,0 +1,257 @@
+# open-skydive — notes.md (dev log)
+
+Tracked human log of what landed at each step, why, and how it was verified.
+This file is **not** runtime output: the CLI writes run summaries to
+`run-notes.md` (gitignored, default path, override with `--notes` /
+`$OPEN_SKYDRIVE_NOTES`).
+
+Companion docs: `README.md` (use/build/configure) · `ARCHITECTURE.md`
+(design spec, REA evidence tags, §12 Phase-3 status).
+
+**Maintenance rule:** every future change appends a dated entry here in the
+same commit series: what changed (per crate/file), the decision + rejected
+alternative, exact verification commands + results, and what remains open.
+
+---
+
+## Phase 1 — spec only (2026-12-15, per ARCHITECTURE.md §1–§10)
+
+- Host + REA probes recorded: Windows NT 10.0.26300.0 AMD64; node/cargo
+  present; REA 5.0.0 composite provider available but Ghidra/IDA
+  `not_configured`, Hopper unsupported on Windows → deep decompile blocked.
+- No lawful Skydive/ChatGPT-desktop target binary on this host → Skydive
+  internals marked `[unknown]`, design derived from documented OS APIs
+  (`[inferred]`). Rule set then and now: never fabricate REA evidence.
+- Designed 10-crate workspace (capture/a11y/actuator/overlay/brain/
+  guardrails/store/ipc/bench/cli), IPC schemas (§3), latency budgets (§4),
+  platform matrix (§5), guardrail tiers (§6), speculative brain (§7),
+  verification plan (§8: bench + 3-target CI).
+
+## Phase 2 — runnable slice, mocks only (ARCHITECTURE.md §11)
+
+- All 10 crates created with traits + mocks; guardrails Tier-1 basics,
+  CPU dirty-rect, priority-queue sketch, `bench` CLI.
+- `cargo check --workspace` passed (MSVC + GNU typecheck).
+- `cargo test` **blocked on that host at that time**: no `link.exe`
+  (VS Build Tools absent), MinGW lacked `libgcc_eh`. Tests written, unrun.
+- serde dropped: crates.io DNS unresolvable on host → schemas stayed plain
+  structs, JSON wire format deferred.
+- Next steps recorded: install VS Build Tools **or** rely on CI; wire Ollama;
+  Windows UIA/WGC backends.
+
+## Phase 3 — completion (2026-12-20, this session)
+
+### Scope decisions (asked user before writing code)
+
+1. **Full Windows native** (chosen) over hardened-core-only / docs-only.
+   Consequence: real UIA/GDI/SendInput/overlay on Windows; macOS+Linux stay
+   typed-error stubs, compile-checked in CI only — never claimed runtime.
+2. **Dry-run default** for real input (chosen): `run` logs actions via
+   `DryRunActuator`; real `SendInput` only behind explicit `--live` (Windows).
+3. **API-first brain** (user override of the suggested Ollama-first): any
+   cloud provider via env key first, local Ollama only as fallback.
+4. Pre-flight probe overturned §11 blockers: VS BuildTools 18 present,
+   `cargo test --workspace` green, crates.io reachable, Ollama down/absent.
+   → serde/ureq/windows-crate deps viable; no zero-dep hand-rolled JSON.
+
+### Step 1 — `ipc` serde wire format (`feat(ipc)` commit)
+
+- `Verb/Action/Rect/A11yNode/FrameMeta/Decision/GuardVerdict` derive
+  serde; Verb snake_case (`space_left`), Decision lowercase
+  (`allow|block|confirm` per ARCH §3).
+- Added: `Action::{validate,to_json,from_json}`, `Rect::{union,intersects,
+  contains_point}`, `A11yNode::{find_by_id,subtree_has_secure}`,
+  `FrameMeta::{KEYFRAME_DIRTY_FRACTION=0.35, needs_keyframe}`.
+  Removed dead `yes()`. Existing public APIs preserved (parallel lanes
+  coded against them).
+- Evidence: `cargo test -p open-skydive-ipc` → 8 passed (round-trip, wire
+  strings, validate pass/fail incl. NaN/missing-coord, rect math, keyframe
+  threshold).
+
+### Step 2 — `guardrails` hardening (`feat(guardrails)` commit)
+
+- Destructive block widened beyond `rm -rf`: whitespace-collapsed match,
+  `rm -r -f`/`--recursive` token scan, `del /s`, `rd /s`, `format c:`,
+  `mkfs`, `dd if=`, `drop|truncate table`, `Remove-Item -Recurse`, `:(){`.
+- Confirm (pay/send/delete/share) now applies to Click/Hotkey/Type/Paste/
+  Press, not just click. Deny-apps/domains case-insensitive exact/substring.
+- `allow_apps` semantics fixed: skips denylists + confirms for listed apps
+  only; **never** overrides secure-field, destructive, or hard-stop.
+- Esc+Esc is now real: single Esc records timestamp, second within 500 ms
+  aborts (`Mutex<Option<Instant>>`); `on_physical_input(Δ>5px)` aborts.
+- Evidence: `cargo test -p open-skydive-guardrails` → 15 passed.
+
+### Step 3 — `brain` API-first router (`feat(brain)` commit)
+
+- Deleted: hand-escaped JSON payload, `num_after` scraping, raw TcpStream,
+  `CloudBackend` stub.
+- New backends: `OpenAiCompatBackend` (OpenAI/OpenRouter/**any**
+  OpenAI-compatible `base_url`), `AnthropicBackend` (`/v1/messages`),
+  `GeminiBackend` (`generateContent`, key never in errors), `LocalBackend`
+  (Ollama `/api/generate`, now fallback only).
+- `RouterBackend` failover in priority order; `from_env()` reads keys only
+  (never prints values): forced `OPEN_SKYDRIVE_BRAIN` = only that provider,
+  otherwise all configured providers in order OpenAI → Anthropic → Gemini →
+  OpenRouter → Ollama fallback.
+- `parse_actions`: fence-strip → whole-string `Action`/`{"actions":[…]}`/
+  array → balanced-brace scan with string-escape tracking; non-finite coords
+  filtered. Default `prefetch`: “open ‹app›” → Launch, “screenshot” → verb.
+- Found+fixed during lane: minimal `{"verb","x","y"}` failed direct parse
+  (`keys` had no serde default) → interim normalized-Value fallback;
+  `ureq="2"` lacks `json` feature → manual `into_string`+`serde_json`;
+  `RouterBackend: Debug` manual impl (dyn trait has none).
+- Evidence: `cargo test -p open-skydive-brain` → 33 passed, hermetic
+  (canned provider payloads, zero network/live/key use).
+
+### Step 4 — Windows native backends (`feat(windows)` commit)
+
+Deps: `windows = 0.58` behind `[target.'cfg(windows)'.dependencies]` only —
+macOS/Linux CI never compiles it. Two compiler-driven fix rounds (handles
+not `Option<>`, `CoCreateInstance(&CUIAutomation,…)` not `::new()`,
+`CurrentControlType()` id → role string, `UIA_PATTERN_ID` not GUID,
+`BSTR` names, 4-arg `TextOutW`).
+
+- `capture`: `WinGdiCapture` — GetDC → metrics → compatible DC/bitmap →
+  `BitBlt(SRCCOPY|CAPTUREBLT)` → `GetDIBits` top-down 32bpp → BGRA→RGBA;
+  `DcGuard` RAII cleanup on every path; `CapturedFrame` length-validated;
+  `CpuDiff::dirty_rects_rgba` pixel-accurate.
+- `a11y`: `WinUiaProvider::snapshot_result` — RawViewWalker walk bounded
+  depth ≤12 / ≤2000 nodes; cross-process COM tolerates
+  `RPC_E_CHANGED_MODE`; password ⇒ `secure=true`, value suppressed;
+  offscreen ⇒ disabled; sentinel bounds ⇒ zero rect; pattern probes
+  Invoke/Toggle/ExpandCollapse/Value/Select. `delta_nodes` now deep-
+  compares (changed value/rect/name detected; old impl compared ids only).
+- `actuator`: `WinSendInput` — **all** keys/coords validated before any
+  `SendInput` (no partial hotkeys); Click/Move/Drag/Scroll(wheel, capped)/
+  Type(unicode pairs, astral-plane → pre-send Err)/Press/Hotkey/Wait(≤5 s);
+  unmapped verbs → typed `unsupported verb` Err. `vk_for` full table.
+  `GuardedActuator` enforces verdicts: Allow→dispatch, Confirm→
+  `confirm-required:…` Err (inner untouched), Block→`blocked:…` Err;
+  `dispatch_confirmed` bypasses Confirm only, never Block.
+  `DryRunActuator` logs verb+shape+`text_len` only — never text content.
+- `overlay`: `WinOverlay` — layered/transparent/topmost/noactivate tool
+  window, `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` attempted,
+  hollow-red Highlight rects + Caption paint, ≤64-message pump per push,
+  Stop ⇒ hide, Drop ⇒ destroy.
+- Non-Windows: `UnsupportedCapture/Actuator`, UIA Err stub, `WinOverlay::new`
+  Err — typed errors, never panics (ARCH §5 rule).
+- Evidence: focused tests 13 passed (a11y 3, actuator 4, capture 4,
+  overlay 2). Env-gated smokes pass on this host: GDI grab 1418×798, UIA
+  snapshot non-empty (823–978 nodes across runs), overlay create+push+drop.
+  No test synthesizes real input (Wait-0 / pre-send errors only).
+
+### Step 5 — `store` + `bench` (`feat(store,bench)` commit)
+
+- Store heap bug fixed: derived `Ord` popped largest-priority/largest-title
+  (max-heap). Now `(Reverse<priority>, Reverse<seq>)`: smaller = more
+  urgent, FIFO tie-break. `Task::new`, `len/is_empty`; note lines sanitized
+  (CR/LF→space) against log injection.
+- Bench: `guardrail_recall` expanded 2→6 cases; new `perception_us`
+  (320×200 RGBA, moving 8×8 block, `dirty_rects_rgba`).
+- Evidence: store 5 passed; bench 2 passed; recall 6/6.
+
+### Step 6 — `cli` pipeline (`feat(cli)` commit)
+
+- Subcommands: `bench [n]` (no-args compat preserved), `doctor`
+  (OS/config/provider-names/capture+a11y probes, exit 0),
+  `config` (policy summary, no values), `run [--live][--task][--config]
+  [--notes]`, `help`. Exit codes: 0 ok · 1 provider/live/IO runtime ·
+  2 usage/config-parse.
+- `run` pipeline: config (`guardrails.toml` or `--config`) → a11y snapshot
+  (real UIA on Windows) → brain plan (or labelled demo fixtures without
+  `--task`) → headless overlay events → per-action `GuardedActuator`
+  (DryRun default; `WinSendInput` only `--live` on Windows) with
+  `ctx_for` (target_id hit → smallest containing node → default;
+  CONFIRM-SKIP/BLOCK/ERROR accounted, inner never called) → store note +
+  queue pop. Confirm/blocked are **correct outcomes**, exit stays 0.
+- `guardrails.toml` parsing: explicit path bad/missing ⇒ exit 2; default
+  path bad ⇒ warn + defaults.
+- Evidence: cli 6 unit tests passed; smokes — `bench 200` exit 0
+  (`guardrail=6/6`), `doctor` exit 0 (`[capture] ok 1418x798`,
+  `[a11y] ok nodes=978`, all keys `unset`, Ollama fallback reported),
+  demo `run` exit 0 (`allowed=2 confirm=0 blocked=0 live=false`),
+  `run --task …` with no provider ⇒ typed connection-refused, exit 1,
+  unknown command ⇒ usage, exit 2. `run --live` never executed.
+
+### Step 7 — reconciliation fixes (same commit series)
+
+- `Action` fields gained `#[serde(default)]` (all but `verb`): minimal
+  model JSON parses directly; brain’s Value-normalization fallback kept as
+  belt-and-braces. Regression test `from_json_minimal_model_output`.
+- CLI bench label corrected `cpm=` → `guardrail_checks_per_min=` +
+  `guardrail_avg_us=` (old label implied action CPM; bench measures the
+  guardrail check only — ARCH §4 CPM target remains unclaimed/unmeasured).
+- Stale `brain default: local-first Ollama…` print → API-first wording.
+- Clippy: `#[derive(Default)]` on unit providers; `cargo clippy --fix`
+  for `map_or`→`is_none_or`, collapsible match-if, `contains()` idiom.
+- Runtime notes renamed `notes.md` → `run-notes.md` (CLI default, help,
+  README, .gitignore) so this tracked dev log is never clobbered by runs.
+- README consistency: store row, `OPEN_SKYDRIVE_NOTES` default, no-key
+  fallback paragraph (doctor reports Ollama fallback, still exit 0).
+
+### Step 8 — docs + CI + git (`docs:` commit)
+
+- `.github/workflows/build.yml`: removed literal trailing `{}` after
+  `${{ matrix.target }}` in both `run:` lines (invalid target bug);
+  added `cargo fmt --all -- --check` job. YAML validated via python-yaml.
+- `README.md` rewritten consistent with landed behavior; sample
+  `guardrails.toml` (no secrets ever); `ARCHITECTURE.md` §11 marked
+  superseded + §12 Phase-3 status with honest remaining list.
+- `git init -b main`; history reconstructed as dependency-ordered atomic
+  commits (see log map below). Intermediate trees grow crate-by-crate in
+  dependency order (ipc → guardrails → brain → store → windows-native →
+  bench → cli → docs) so each layer depends only on earlier commits.
+
+### Final verification (2026-12-20, settled tree)
+
+| Command | Result |
+|---|---|
+| `cargo test --workspace` | **83 passed, 0 failed** (ipc 9, guardrails 15, brain 33, a11y 3, actuator 4, capture 4, overlay 2, store 5, bench 2, cli 6) |
+| `cargo clippy --workspace --all-targets` | 0 warnings |
+| `cargo fmt --all -- --check` | clean |
+| `cargo check --target x86_64-unknown-linux-gnu` (8 pure crates) | clean — non-Windows cfg branches compile |
+| `cargo check --target aarch64-apple-darwin` (8 pure crates) | clean |
+| brain+cli cross-checks on this host | blocked only in `ring` cc build (no Linux/macOS C compiler here); CI runners have cc — expected green there |
+| env-gated smokes (`OPEN_SKYDRIVE_TEST_GRAB/UIA/OVERLAY=1`) | GDI grab + UIA snapshot + overlay lifecycle pass |
+| `run` demo / `run --task` no-provider / bogus cmd | exit 0 / exit 1 typed / exit 2 usage |
+
+### Commit ↔ step map
+
+| Commit subject (prefix) | Step |
+|---|---|
+| `chore(ipc):` | 1 |
+| `feat(guardrails):` | 2 |
+| `feat(brain):` | 3 |
+| `feat(store):` | 5 (store half) |
+| `feat(windows):` | 4 |
+| `feat(bench):` | 5 (bench half) |
+| `feat(cli):` | 6 + 7 |
+| `docs:` | 8 (incl. this file) |
+
+Exact hashes: `git log --oneline`.
+
+---
+
+## Remaining / not done (honest list)
+
+- macOS runtime backends (ScreenCaptureKit / AX / CGEvent) — not implemented;
+  Linux runtime (PipeWire-portal / AT-SPI2 / uinput) — not implemented.
+  Both are typed-error stubs today; CI type-checks only.
+- Tier-2 confirm has no HUD/biometric wiring: CLI skips confirm-required
+  actions safely (dry-run and live alike) instead of prompting.
+- Transport: serde JSON wire exists; shared-memory ring + WebRTC/WS (§3)
+  not implemented. SQLite in `store` not implemented (scratchpad + heap).
+- Overlay paint is minimal (rects + caption); canvas drawing unimplemented.
+- `--live` path compiled + unit-tested (Wait-0/pre-send errors) but never
+  benchmarked end-to-end by design; perception→click latency/CPM targets
+  (§4) remain goals, not measurements. Skydive dirty-rect/keyframe probes
+  (§10) still need a target binary + runtime telemetry.
+- REA deep decompile still needs `rea doctor`/Ghidra + a lawful target path.
+
+## Next-step candidates
+
+1. Push to GitHub → watch 3-target CI (first real mac/linux compile signal
+   for brain+cli incl. `ring`).
+2. HUD confirm wiring: overlay Stop/confirm key → `Guardrails` verdict loop.
+3. macOS/Linux backend spikes behind the existing traits.
+4. `doctor --live-probe` opt-in grab+snapshot latency print vs §4 budgets.

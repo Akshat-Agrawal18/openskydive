@@ -1,0 +1,149 @@
+# open-skydive
+
+Local-first OS computer-use agent skeleton (Rust workspace, 10 crates).
+Windows-native capture / accessibility / actuator / overlay; API-first brain
+that can talk to any provider via environment variables. Dry-run by default —
+real input is sent only with explicit `--live` on Windows.
+
+## Status (honest)
+
+| Area | Status |
+|---|---|
+| Windows capture (GDI) | Implemented (`WinGdiCapture`, `CpuDiff::dirty_rects_rgba`) |
+| Windows a11y (UIA) | Implemented (`WinUiaProvider::snapshot_result`) |
+| Windows actuator (SendInput) | Implemented (`WinSendInput`), behind guardrails + `--live` |
+| Windows overlay | Implemented minimal paint (`WinOverlay`); CLI uses `HeadlessOverlay` |
+| macOS / Linux backends | Compile-checked in CI only; runtime backends are typed-error stubs (`UnsupportedCapture`, `UnsupportedActuator`, UIA unsupported) — ScreenCaptureKit/AX/CGEvent and PipeWire/AT-SPI2/uinput not yet implemented |
+| Brain providers | OpenAI-compatible / Anthropic / Gemini / Ollama-fallback router via env (`brain::from_env`, `RouterBackend`); `LocalBackend` kept |
+| IPC wire | Serde JSON (`Action`, `A11yNode`, `FrameMeta`, `GuardVerdict`); shared-memory/WebRTC transport not implemented |
+| Store | `run-notes.md` runtime scratchpad + in-memory priority queue; SQLite still pending (tracked `notes.md` at repo root is the dev log, not runtime output) |
+| CLI | `bench` / `doctor` / `config` / `run` / `help`; dry-run default |
+
+## Build prerequisites
+
+- Rust stable (`cargo`, `rustc`).
+- Windows (msvc target): Visual Studio Build Tools with the C++ workload
+  (MSVC linker `link.exe`). Alternative: `x86_64-pc-windows-gnu` target with a
+  MinGW/GCC toolchain.
+- macOS/Linux: stable toolchain; CI type-checks those targets, runtime
+  backends there are stubs.
+
+## Quickstart
+
+```sh
+cargo test --workspace
+cargo run -p open-skydive-cli -- bench
+cargo run -p open-skydive-cli -- bench 200
+cargo run -p open-skydive-cli -- doctor
+cargo run -p open-skydive-cli -- run            # demo fixture actions, dry-run
+cargo run -p open-skydive-cli -- run --task "open settings"   # dry-run, needs a brain provider
+cargo run -p open-skydive-cli -- run --live     # windows only; never run blind
+cargo run -p open-skydive-cli -- config
+cargo run -p open-skydive-cli -- help
+```
+
+No-args and `bench` both run the bench (backwards compatible).
+
+## Provider environment variables
+
+Values are never printed by the CLI (`doctor`/`config` show only `set`/`unset`).
+Never commit key values to the repo.
+
+| Variable | Purpose | Default |
+|---|---|---|
+| `OPENAI_API_KEY` | OpenAI / OpenAI-compatible API key | — |
+| `ANTHROPIC_API_KEY` | Anthropic API key | — |
+| `GEMINI_API_KEY` | Gemini API key (alias below) | — |
+| `GOOGLE_API_KEY` | Google/Gemini API key | — |
+| `OPENROUTER_API_KEY` | OpenRouter API key | — |
+| `OPENAI_BASE_URL` | OpenAI-compatible base URL override | provider default |
+| `OPENAI_MODEL` | OpenAI-compatible model | provider default |
+| `ANTHROPIC_MODEL` | Anthropic model | provider default |
+| `CLAUDE_MODEL` | Anthropic model alias | provider default |
+| `GEMINI_MODEL` | Gemini model | provider default |
+| `OPENROUTER_MODEL` | OpenRouter model | provider default |
+| `OPEN_SKYDRIVE_BRAIN` | Force brain backend selection | auto-detect, Ollama fallback |
+| `OPEN_SKYDRIVE_NOTES` | Default runtime notes file path | `run-notes.md` (gitignored) |
+| `OPEN_SKYDRIVE_TEST_GRAB` | Gate for manual capture smoke tests | unset = skip |
+
+With no provider key set, the router falls back to local Ollama
+(`http://127.0.0.1:11434`, model `qwen2.5:3b`, `ollama serve` required):
+`doctor` still exits 0 and reports the fallback endpoint; `run --task ...`
+exits 1 with a typed unreachable-provider error if Ollama is not running.
+Set any API key above to go API-first.
+
+## Guardrails (`guardrails.toml`)
+
+Tracked sample at repo root. Copy/edit it, or pass `--config PATH`.
+`local-guardrails.toml` is gitignored for machine-local overrides.
+
+```toml
+deny_domains = []
+deny_apps = []
+allow_apps = []
+```
+
+- `deny_domains` / `deny_apps`: Tier-1 block lists.
+- `allow_apps`: skips ordinary Tier-2 confirm/denylist gating for listed apps
+  only. It never overrides secure-field blocks, destructive blocks, or abort.
+- Never put secrets in this file.
+
+## Safety model
+
+- **Tier 1 (block, synchronous, pre-dispatch):** secure/password fields,
+  destructive intents (`rm -rf` family, `drop table`, `format c:`, …),
+  denylisted domains/apps, active hard-stop.
+- **Tier 2 (confirm):** pay/checkout, send, delete, public-share targets.
+  CLI prints `CONFIRM-SKIP … (wire HUD confirm to proceed)` in dry-run.
+- **Physical override:** Esc+Esc (within 500ms) or pointer delta >5px aborts;
+  mouse/keyboard from the real user always wins.
+- **Dry-run default:** `run` without `--live` dispatches to `DryRunActuator`
+  only. Real `SendInput` requires `--live` on Windows.
+- **Privacy:** zero raw AV retained on disk; secure-field values scrubbed
+  (UIA provider drops password values); dry-run log records shape/length only,
+  never text content. Provider/secret values are never printed by the CLI.
+
+## Latency budgets (targets)
+
+Targets from `ARCHITECTURE.md` §4. Bench measures the guardrail-check and
+perception (CPU diff) paths only — these numbers are **not** claimed
+end-to-end latency.
+
+| Stage | Target |
+|---|---|
+| A11y delta extract | <5ms |
+| Guardrail Tier-1 check (sync) | <2ms |
+| Esc+Esc / physical-input abort | <1ms |
+| Local perception→click e2e | <40ms (goal, unmeasured) |
+| Cloud perception→click e2e | <120ms (goal, unmeasured) |
+| Fast-mode CPM (synthetic) | >450 |
+
+## Project layout
+
+| Crate | Owns |
+|---|---|
+| `crates/ipc` | Wire schemas (`Action`, `A11yNode`, `Verb`, `GuardVerdict`, serde JSON) |
+| `crates/capture` | Screen capture + CPU dirty-rect diff |
+| `crates/a11y` | Normalized a11y tree (UIA on Windows, mock elsewhere) |
+| `crates/actuator` | Input dispatch (SendInput on Windows, dry-run, guarded wrapper) |
+| `crates/overlay` | Transparent HUD events (headless recorder + minimal Win overlay) |
+| `crates/brain` | API-first model router (env-selected providers, Ollama fallback) |
+| `crates/guardrails` | Tier-1 policy / Tier-2 confirm / physical override |
+| `crates/store` | `run-notes.md` runtime scratchpad + priority task queue (smaller = more urgent, FIFO tie-break); tracked root `notes.md` is the human dev log |
+| `crates/bench` | Synthetic guardrail-recall + perception benchmarks |
+| `crates/cli` | `open-skydive` binary (`bench`/`doctor`/`config`/`run`/`help`) |
+
+## CI
+
+`.github/workflows/build.yml`: `cargo check` + `cargo test` for
+`x86_64-pc-windows-msvc` (windows-latest), `x86_64-unknown-linux-gnu`
+(ubuntu-latest), `aarch64-apple-darwin` (macos-latest), plus a
+`cargo fmt --all -- --check` job. macOS/Linux are compile-checked only.
+
+## License
+
+MIT OR Apache-2.0 (`license.workspace = true` in crate manifests).
+
+See `ARCHITECTURE.md` for the full design and Phase-3 status, and `notes.md`
+(repo root) for the step-by-step dev log: what landed at each iteration, the
+decisions behind it, and the evidence (exact commands + test counts).

@@ -1,0 +1,30 @@
+# open-skydive guardrails policy (sample, tracked in repo).
+#
+# Copy to `guardrails.toml` at the repo root (or pass --config PATH) to tighten
+# policy. This sample intentionally starts empty: no domains/apps denied.
+#
+# Safety notes:
+# - The allowlist (`allow_apps`) NEVER overrides secure-field blocks,
+#   destructive-action blocks (e.g. `rm -rf`, `drop table`), denylist hits,
+#   or an active hard-stop (Esc+Esc / physical override). Allowlist entries
+#   only affect ordinary app gating, never Tier-1 safety rules.
+# - NEVER put secrets in this file: no API keys, tokens, passwords, or
+#   credentials of any kind. Secrets belong in environment variables only.
+#   Policy contents (domain/app names) are not secret, but key material is.
+# - Use `local-guardrails.toml` (gitignored) for machine-local overrides.
+
+# Domains whose presence in URL/label/text blocks the action (Tier 1).
+# Example:
+# deny_domains = ["146.190.0.0/16", "evil.example"]
+deny_domains = []
+
+# Apps (matched case-insensitively against the foreground app) that are
+# always blocked (Tier 1). Example:
+# deny_apps = ["KeePass", "SomeBankApp"]
+deny_apps = []
+
+# Apps allowed to proceed past ordinary Tier-2 confirm prompts for
+# non-sensitive actions. Does NOT override secure fields, destructive
+# intents, denylists, or hard-stop. Example:
+# allow_apps = ["MyEditor"]
+allow_apps = []
