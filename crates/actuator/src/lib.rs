@@ -420,12 +420,13 @@ mod t {
     fn guarded_rejects_invalid_actions() {
         let guard = Arc::new(Guardrails::default());
         // NaN coordinate: invalid before guardrails, inner never called (both paths)
-        let mut g =
-            GuardedActuator::new(MockActuator::default(), guard.clone(), ctx("ok", false));
+        let mut g = GuardedActuator::new(MockActuator::default(), guard.clone(), ctx("ok", false));
         let e = g.dispatch(&Action::click(f64::NAN, 0.0)).unwrap_err();
         assert!(e.starts_with("invalid-action:"), "{e}");
         assert!(g.inner.log.is_empty());
-        let e = g.dispatch_confirmed(&Action::click(f64::NAN, 0.0)).unwrap_err();
+        let e = g
+            .dispatch_confirmed(&Action::click(f64::NAN, 0.0))
+            .unwrap_err();
         assert!(e.starts_with("invalid-action:"), "{e}");
         assert!(g.inner.log.is_empty());
         // click missing y likewise

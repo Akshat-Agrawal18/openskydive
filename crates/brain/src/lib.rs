@@ -484,7 +484,10 @@ impl std::fmt::Debug for RouterBackend {
 impl RouterBackend {
     /// Provider endpoints in failover order (for `doctor`/diagnostics; contains no keys).
     pub fn endpoints(&self) -> Vec<String> {
-        self.backends.iter().map(|b| b.endpoint().to_string()).collect()
+        self.backends
+            .iter()
+            .map(|b| b.endpoint().to_string())
+            .collect()
     }
 }
 impl BrainBackend for RouterBackend {
