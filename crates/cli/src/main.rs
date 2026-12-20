@@ -1,0 +1,673 @@
+use open_skydive_actuator::{Actuator, DryRunActuator, GuardedActuator};
+use open_skydive_guardrails::{Ctx, Guardrails, Policy};
+use open_skydive_ipc::{A11yNode, Action, Verb};
+use open_skydive_overlay::{HeadlessOverlay, Overlay, OverlayEvent};
+use open_skydive_store::{Store, Task};
+use serde::Deserialize;
+use std::path::Path;
+use std::sync::Arc;
+
+#[cfg(windows)]
+use open_skydive_a11y::WinUiaProvider;
+#[cfg(windows)]
+use open_skydive_actuator::WinSendInput;
+#[cfg(windows)]
+use open_skydive_capture::{ScreenCapture, WinGdiCapture};
+
+use open_skydive_brain::BrainBackend;
+
+const PROVIDER_VARS: &[&str] = &[
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "OPENROUTER_API_KEY",
+    "OPENAI_BASE_URL",
+    "OPENAI_MODEL",
+    "ANTHROPIC_MODEL",
+    "CLAUDE_MODEL",
+    "GEMINI_MODEL",
+    "OPENROUTER_MODEL",
+    "OPEN_SKYDRIVE_BRAIN",
+    "OPEN_SKYDRIVE_NOTES",
+    "OPEN_SKYDRIVE_TEST_GRAB",
+];
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct TomlPolicy {
+    #[serde(default)]
+    deny_domains: Vec<String>,
+    #[serde(default)]
+    deny_apps: Vec<String>,
+    #[serde(default)]
+    allow_apps: Vec<String>,
+}
+
+impl From<TomlPolicy> for Policy {
+    fn from(t: TomlPolicy) -> Self {
+        Self {
+            deny_domains: t.deny_domains,
+            deny_apps: t.deny_apps,
+            allow_apps: t.allow_apps,
+        }
+    }
+}
+
+fn usage() -> &'static str {
+    "usage: open-skydive <command> [options]\n\
+commands:\n\
+  bench [n]                run guardrail bench (default n=1000)\n\
+  doctor                   print OS/config/provider/brain/capture/a11y probe (no secrets)\n\
+  config [--config PATH]   print guardrails policy summary + provider summary (names only)\n\
+  run [--live] [--task TEXT] [--config PATH] [--notes PATH]\n\
+                           pipeline: config -> a11y -> brain -> overlay -> guard -> store\n\
+                           dry-run by default; --live sends real input (windows only)\n\
+  help                     show this help\n\
+flags:\n\
+  --live                   dispatch real input instead of dry-run (windows only)\n\
+  --task TEXT              task text for the brain (omit for demo fixture actions)\n\
+  --config PATH            guardrails.toml path (default: ./guardrails.toml if present)\n\
+  --notes PATH             run-notes.md path (default: $OPEN_SKYDRIVE_NOTES or ./run-notes.md)\n\
+env vars (names only, values never printed):\n\
+  OPENAI_API_KEY ANTHROPIC_API_KEY GEMINI_API_KEY GOOGLE_API_KEY OPENROUTER_API_KEY\n\
+  OPENAI_BASE_URL OPENAI_MODEL ANTHROPIC_MODEL CLAUDE_MODEL GEMINI_MODEL OPENROUTER_MODEL\n\
+  OPEN_SKYDRIVE_BRAIN OPEN_SKYDRIVE_NOTES OPEN_SKYDRIVE_TEST_GRAB"
+}
+
+fn load_policy(explicit: Option<&str>) -> Result<(Policy, String), String> {
+    let (path, is_explicit) = match explicit {
+        Some(p) => (p.to_string(), true),
+        None => ("guardrails.toml".to_string(), false),
+    };
+    if !is_explicit && !Path::new(&path).exists() {
+        return Ok((Policy::default(), "<default>".to_string()));
+    }
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("cannot read {path}: {e}"))?;
+    match toml::from_str::<TomlPolicy>(&text) {
+        Ok(t) => Ok((Policy::from(t), path)),
+        Err(e) => {
+            if is_explicit {
+                Err(format!("cannot parse {path}: {e}"))
+            } else {
+                eprintln!("warning: cannot parse {path}: {e}; using default policy");
+                Ok((Policy::default(), "<default>".to_string()))
+            }
+        }
+    }
+}
+
+fn summarize_vars<F: Fn(&str) -> Option<String>>(get: F) -> Vec<String> {
+    PROVIDER_VARS
+        .iter()
+        .map(|name| {
+            let set = get(name).map(|v| !v.is_empty()).unwrap_or(false);
+            format!("{name}={}", if set { "set" } else { "unset" })
+        })
+        .collect()
+}
+
+fn provider_summary() -> Vec<String> {
+    summarize_vars(|k| std::env::var(k).ok())
+}
+
+fn ctx_for(action: &Action, nodes: &[A11yNode]) -> Ctx {
+    let mut flat: Vec<&A11yNode> = Vec::new();
+    open_skydive_a11y::flatten(nodes, &mut flat);
+    if let Some(id) = &action.target_id {
+        if let Some(n) = flat.iter().find(|n| &n.id == id) {
+            return Ctx {
+                target_label: n.name.clone().unwrap_or_else(|| n.role.clone()),
+                target_secure: n.secure,
+                app: String::new(),
+                ..Default::default()
+            };
+        }
+    }
+    if let (Some(x), Some(y)) = (action.x, action.y) {
+        let hit = flat
+            .iter()
+            .filter(|n| {
+                x >= n.rect.x && x < n.rect.x + n.rect.w && y >= n.rect.y && y < n.rect.y + n.rect.h
+            })
+            .min_by(|a, b| {
+                a.rect
+                    .area()
+                    .partial_cmp(&b.rect.area())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+        if let Some(n) = hit {
+            return Ctx {
+                target_label: n.name.clone().unwrap_or_else(|| n.role.clone()),
+                target_secure: n.secure,
+                app: String::new(),
+                ..Default::default()
+            };
+        }
+    }
+    Ctx::default()
+}
+
+fn print_provider_summary() {
+    for line in provider_summary() {
+        println!("{line}");
+    }
+}
+
+fn bench_cmd(arg: Option<&str>) -> i32 {
+    let n: usize = match arg {
+        None => 1000,
+        Some(s) => match s.parse::<usize>() {
+            Ok(v) => v,
+            Err(_) => {
+                eprintln!("usage: open-skydive bench [n] (bad n: {s})");
+                return 2;
+            }
+        },
+    };
+    let r = open_skydive_bench::run(n);
+    let (ok, tot) = open_skydive_bench::guardrail_recall();
+    let perc = open_skydive_bench::perception_us(n);
+    println!(
+        "open-skydive slice: guardrail_avg_us={:.1} guardrail_checks_per_min={:.0} guardrail={ok}/{tot} perception_us={perc:.1}",
+        r.avg_us, r.cpm
+    );
+    println!("brain: API-first router (env keys -> OpenAI-compat/Anthropic/Gemini, Ollama fallback; see crates/brain)");
+    0
+}
+
+fn doctor_cmd() -> i32 {
+    println!(
+        "os={} arch={}",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    );
+    println!("open-skydive={}", env!("CARGO_PKG_VERSION"));
+    match load_policy(None) {
+        Ok((policy, path)) => {
+            println!(
+                "[config] path={path} deny_domains={} deny_apps={} allow_apps={}",
+                policy.deny_domains.len(),
+                policy.deny_apps.len(),
+                policy.allow_apps.len()
+            );
+        }
+        Err(e) => println!("[config] error: {e}"),
+    }
+    print_provider_summary();
+    match open_skydive_brain::from_env() {
+        Ok(backend) => println!(
+            "[brain] router configured (endpoint={})",
+            backend.endpoint()
+        ),
+        Err(e) => println!("[brain] no brain configured: {e}"),
+    }
+    #[cfg(windows)]
+    {
+        let cap = WinGdiCapture;
+        match cap.grab() {
+            Ok(frame) => println!("[capture] ok {}x{}", frame.w, frame.h),
+            Err(e) => println!("[capture] error: {e}"),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        println!("[capture] unsupported platform");
+    }
+    #[cfg(windows)]
+    {
+        let provider = WinUiaProvider::new();
+        match provider.snapshot_result() {
+            Ok(nodes) => {
+                let mut flat: Vec<&A11yNode> = Vec::new();
+                open_skydive_a11y::flatten(&nodes, &mut flat);
+                println!("[a11y] ok nodes={}", flat.len());
+            }
+            Err(e) => println!("[a11y] error: {e}"),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        println!("[a11y] unsupported platform");
+    }
+    0
+}
+
+fn config_cmd(args: &[String]) -> i32 {
+    let mut explicit: Option<String> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--config" => {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => explicit = Some(v.clone()),
+                    None => {
+                        eprintln!("usage: open-skydive config [--config PATH]");
+                        return 2;
+                    }
+                }
+            }
+            other if other.starts_with("--config=") => {
+                explicit = Some(other.trim_start_matches("--config=").to_string());
+            }
+            other => {
+                eprintln!("usage: open-skydive config [--config PATH] (unknown: {other})");
+                return 2;
+            }
+        }
+        i += 1;
+    }
+    match load_policy(explicit.as_deref()) {
+        Ok((policy, path)) => {
+            println!("[config] path={path}");
+            println!("deny_domains={:?}", policy.deny_domains);
+            println!("deny_apps={:?}", policy.deny_apps);
+            println!("allow_apps={:?}", policy.allow_apps);
+            print_provider_summary();
+            0
+        }
+        Err(e) => {
+            eprintln!("[config] {e}");
+            1
+        }
+    }
+}
+
+struct RunOpts {
+    live: bool,
+    task: Option<String>,
+    config: Option<String>,
+    notes: Option<String>,
+}
+
+fn parse_run_args(args: &[String]) -> Result<RunOpts, i32> {
+    let mut opts = RunOpts {
+        live: false,
+        task: None,
+        config: None,
+        notes: None,
+    };
+    let usage_err = |msg: &str| -> i32 {
+        eprintln!("{msg}\n{}", usage());
+        2
+    };
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        let inline_val = |flag: &str| -> Option<String> {
+            a.strip_prefix(&format!("{flag}=")).map(|s| s.to_string())
+        };
+        if a == "--live" {
+            opts.live = true;
+        } else if a == "--task" || inline_val("--task").is_some() {
+            if let Some(v) = inline_val("--task") {
+                opts.task = Some(v);
+            } else {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => opts.task = Some(v.clone()),
+                    None => return Err(usage_err("usage: --task requires TEXT")),
+                }
+            }
+        } else if a == "--config" || inline_val("--config").is_some() {
+            if let Some(v) = inline_val("--config") {
+                opts.config = Some(v);
+            } else {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => opts.config = Some(v.clone()),
+                    None => return Err(usage_err("usage: --config requires PATH")),
+                }
+            }
+        } else if a == "--notes" || inline_val("--notes").is_some() {
+            if let Some(v) = inline_val("--notes") {
+                opts.notes = Some(v);
+            } else {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => opts.notes = Some(v.clone()),
+                    None => return Err(usage_err("usage: --notes requires PATH")),
+                }
+            }
+        } else {
+            return Err(usage_err(&format!("unknown flag: {a}")));
+        }
+        i += 1;
+    }
+    Ok(opts)
+}
+
+fn snapshot_nodes() -> Vec<A11yNode> {
+    #[cfg(windows)]
+    {
+        let provider = WinUiaProvider::new();
+        match provider.snapshot_result() {
+            Ok(nodes) => nodes,
+            Err(e) => {
+                println!("[a11y] snapshot error: {e} (using empty)");
+                Vec::new()
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        use open_skydive_a11y::A11yProvider;
+        println!("[a11y] unsupported platform (using mock empty)");
+        open_skydive_a11y::MockA11y { nodes: Vec::new() }.snapshot()
+    }
+}
+
+fn run_cmd(args: &[String]) -> i32 {
+    let opts = match parse_run_args(args) {
+        Ok(o) => o,
+        Err(code) => return code,
+    };
+    let live = opts.live;
+    let task = opts.task.clone();
+
+    // [config]
+    let (policy, path) = match load_policy(opts.config.as_deref()) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("[config] {e}");
+            return 1;
+        }
+    };
+    println!(
+        "[config] path={path} deny_domains={} deny_apps={} allow_apps={}",
+        policy.deny_domains.len(),
+        policy.deny_apps.len(),
+        policy.allow_apps.len()
+    );
+
+    // [a11y]
+    let nodes = snapshot_nodes();
+    let mut flat: Vec<&A11yNode> = Vec::new();
+    open_skydive_a11y::flatten(&nodes, &mut flat);
+    println!("[a11y] roots={} flattened={}", nodes.len(), flat.len());
+
+    // [brain]
+    let actions: Vec<Action> = if let Some(task_text) = &task {
+        match open_skydive_brain::from_env() {
+            Ok(backend) => {
+                let a11y_json = serde_json::to_string(&nodes).unwrap_or_default();
+                match backend.plan(task_text, &a11y_json) {
+                    Ok(a) => {
+                        println!("[brain] planned {} actions", a.len());
+                        a
+                    }
+                    Err(e) => {
+                        eprintln!("[brain] error: {e}");
+                        return 1;
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("[brain] error: {e}");
+                return 1;
+            }
+        }
+    } else {
+        println!("[brain] demo fixture actions (no --task)");
+        vec![Action::click(100.0, 100.0), Action::new(Verb::Screenshot)]
+    };
+
+    // [overlay]
+    let mut overlay = HeadlessOverlay::default();
+    overlay.push(OverlayEvent::Caption(
+        task.clone().unwrap_or_else(|| "demo".to_string()),
+    ));
+    if let Some(first) = actions.first() {
+        overlay.push(OverlayEvent::Highlight {
+            x: first.x.unwrap_or(0.0),
+            y: first.y.unwrap_or(0.0),
+            w: 0.0,
+            h: 0.0,
+            label: format!("{:?}", first.verb),
+        });
+    }
+    println!("[overlay] events={}", overlay.events.len());
+
+    // [guard]
+    let guard = Arc::new(Guardrails::new(policy));
+    let mode = if live { "live" } else { "dry-run" };
+    macro_rules! dispatch_all {
+        ($inner:expr) => {{
+            let mut guarded = GuardedActuator::new($inner, guard.clone(), Ctx::default());
+            let (mut allowed, mut confirmed, mut blocked, mut errors) =
+                (0usize, 0usize, 0usize, 0usize);
+            for action in &actions {
+                guarded.ctx = ctx_for(action, &nodes);
+                match guarded.dispatch(action) {
+                    Ok(()) => {
+                        allowed += 1;
+                        println!("  allow {:?} -> dispatched ({mode})", action.verb);
+                    }
+                    Err(e) if e.starts_with("confirm-required:") => {
+                        confirmed += 1;
+                        println!("  CONFIRM-SKIP {e} (wire HUD confirm to proceed)");
+                    }
+                    Err(e) if e.starts_with("blocked:") => {
+                        blocked += 1;
+                        println!("  BLOCK {e}");
+                    }
+                    Err(e) => {
+                        errors += 1;
+                        println!("  ERROR {e}");
+                    }
+                }
+            }
+            (allowed, confirmed, blocked, errors)
+        }};
+    }
+    let (allowed, confirmed, blocked, errors) = if live {
+        #[cfg(windows)]
+        {
+            dispatch_all!(WinSendInput::new())
+        }
+        #[cfg(not(windows))]
+        {
+            eprintln!("[guard] --live unsupported on this platform");
+            return 1;
+        }
+    } else {
+        dispatch_all!(DryRunActuator::default())
+    };
+
+    // [store]
+    let notes_path = opts
+        .notes
+        .clone()
+        .or_else(|| {
+            std::env::var("OPEN_SKYDRIVE_NOTES")
+                .ok()
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| "run-notes.md".to_string());
+    let mut store = Store::new(notes_path.clone());
+    let note = format!(
+        "run task={:?} allowed={allowed} confirm={confirmed} blocked={blocked} live={live}",
+        task
+    );
+    if let Err(e) = store.append_note(&note) {
+        eprintln!("[store] append_note failed: {e}");
+        return 1;
+    }
+    let task_label = task.clone().unwrap_or_else(|| "demo".to_string());
+    store.push(Task::new(5, task_label));
+    let popped_title = store.pop().map(|t| t.title).unwrap_or_default();
+    println!("[store] notes={notes_path} popped={popped_title:?}");
+
+    println!(
+        "done: allowed={allowed} confirm={confirmed} blocked={blocked} errors={errors} live={live}"
+    );
+    0
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let code = match args.get(1).map(|s| s.as_str()) {
+        None => bench_cmd(args.get(2).map(|s| s.as_str())),
+        Some("bench") => bench_cmd(args.get(2).map(|s| s.as_str())),
+        Some("doctor") => doctor_cmd(),
+        Some("config") => config_cmd(&args[2..]),
+        Some("run") => run_cmd(&args[2..]),
+        Some("help") | Some("-h") | Some("--help") => {
+            println!("{}", usage());
+            0
+        }
+        Some(other) => {
+            eprintln!("{other} unknown\n{}", usage());
+            2
+        }
+    };
+    if code != 0 {
+        std::process::exit(code);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use open_skydive_ipc::Rect;
+    use std::collections::HashMap;
+
+    fn node(id: &str, name: &str, rect: Rect, secure: bool, children: Vec<A11yNode>) -> A11yNode {
+        A11yNode {
+            id: id.into(),
+            role: "Button".into(),
+            name: Some(name.into()),
+            value: None,
+            rect,
+            enabled: true,
+            secure,
+            actions: Vec::new(),
+            children,
+        }
+    }
+
+    #[test]
+    fn toml_policy_valid_and_empty() {
+        let p: TomlPolicy = toml::from_str("deny_domains = [\"evil.example\"]\n").unwrap();
+        assert_eq!(p.deny_domains, vec!["evil.example".to_string()]);
+        assert!(p.deny_apps.is_empty());
+        assert!(p.allow_apps.is_empty());
+        let policy: Policy = p.into();
+        assert_eq!(policy.deny_domains.len(), 1);
+
+        let empty: TomlPolicy = toml::from_str("").unwrap();
+        assert!(empty.deny_domains.is_empty());
+        assert!(empty.deny_apps.is_empty());
+        assert!(empty.allow_apps.is_empty());
+    }
+
+    #[test]
+    fn load_policy_missing_explicit_is_err() {
+        let missing = std::env::temp_dir().join(format!(
+            "open-skydive-missing-guardrails-{}.toml",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&missing);
+        assert!(load_policy(Some(missing.to_str().unwrap())).is_err());
+    }
+
+    #[test]
+    fn ctx_for_target_id_hit() {
+        let child = node(
+            "child",
+            "Pay",
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 50.0,
+                h: 20.0,
+            },
+            true,
+            Vec::new(),
+        );
+        let root = node(
+            "root",
+            "Root",
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 100.0,
+                h: 100.0,
+            },
+            false,
+            vec![child],
+        );
+        let mut a = Action::click(5.0, 5.0);
+        a.target_id = Some("child".into());
+        let ctx = ctx_for(&a, &[root]);
+        assert_eq!(ctx.target_label, "Pay");
+        assert!(ctx.target_secure);
+        assert_eq!(ctx.app, "");
+    }
+
+    #[test]
+    fn ctx_for_point_hit_smallest() {
+        let child = node(
+            "child",
+            "Child",
+            Rect {
+                x: 10.0,
+                y: 10.0,
+                w: 20.0,
+                h: 20.0,
+            },
+            false,
+            Vec::new(),
+        );
+        let root = node(
+            "root",
+            "Parent",
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 200.0,
+                h: 200.0,
+            },
+            false,
+            vec![child],
+        );
+        let ctx = ctx_for(&Action::click(15.0, 15.0), &[root]);
+        assert_eq!(ctx.target_label, "Child");
+        assert!(!ctx.target_secure);
+    }
+
+    #[test]
+    fn ctx_for_miss_default() {
+        let root = node(
+            "root",
+            "Parent",
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 10.0,
+                h: 10.0,
+            },
+            false,
+            Vec::new(),
+        );
+        let ctx = ctx_for(&Action::click(999.0, 999.0), &[root]);
+        assert_eq!(ctx.target_label, "");
+        assert!(!ctx.target_secure);
+    }
+
+    #[test]
+    fn provider_summary_never_leaks_values() {
+        let mut map: HashMap<String, String> = HashMap::new();
+        map.insert("OPENAI_API_KEY".into(), "sk-fake-secret".into());
+        let lines = summarize_vars(|k| map.get(k).cloned());
+        for line in &lines {
+            assert!(
+                line.ends_with("=set") || line.ends_with("=unset"),
+                "line={line}"
+            );
+            assert!(!line.contains("sk-fake"), "line={line}");
+        }
+        assert!(lines.contains(&"OPENAI_API_KEY=set".to_string()));
+        assert!(lines.contains(&"ANTHROPIC_API_KEY=unset".to_string()));
+    }
+}

@@ -1,0 +1,23 @@
+[package]
+name = "open-skydive-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "open-skydive"
+path = "src/main.rs"
+
+[dependencies]
+open-skydive-a11y = { path = "../a11y" }
+open-skydive-actuator = { path = "../actuator" }
+open-skydive-bench = { path = "../bench" }
+open-skydive-brain = { path = "../brain" }
+open-skydive-capture = { path = "../capture" }
+open-skydive-guardrails = { path = "../guardrails" }
+open-skydive-ipc = { path = "../ipc" }
+open-skydive-overlay = { path = "../overlay" }
+open-skydive-store = { path = "../store" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
