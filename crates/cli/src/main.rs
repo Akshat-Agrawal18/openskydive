@@ -169,7 +169,7 @@ fn bench_cmd(arg: Option<&str>) -> i32 {
     let perc = open_skydive_bench::perception_us(n);
     println!(
         "open-skydive slice: guardrail_avg_us={:.1} guardrail_checks_per_min={:.0} guardrail={ok}/{tot} perception_us={perc:.1}",
-        r.avg_us, r.cpm
+        r.avg_us, r.checks_per_min
     );
     println!("brain: API-first router (env keys -> OpenAI-compat/Anthropic/Gemini, Ollama fallback; see crates/brain)");
     0

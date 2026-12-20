@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 pub struct BenchResult {
     pub iters: usize,
     pub avg_us: f64,
-    pub cpm: f64,
+    /// Guardrail checks per minute (NOT action CPM — see ARCHITECTURE.md §4 honesty note).
+    pub checks_per_min: f64,
     pub guard_blocked: usize,
     pub guard_total: usize,
 }
@@ -27,7 +28,7 @@ pub fn run(iters: usize) -> BenchResult {
     BenchResult {
         iters,
         avg_us: secs * 1e6 / iters.max(1) as f64,
-        cpm: iters as f64 / secs * 60.0,
+        checks_per_min: iters as f64 / secs * 60.0,
         guard_blocked: blocked,
         guard_total: iters,
     }
@@ -142,7 +143,7 @@ mod tests {
         let r0 = run(0);
         assert_eq!(r0.iters, 0);
         assert!(r0.avg_us.is_finite());
-        assert!(r0.cpm.is_finite());
+        assert!(r0.checks_per_min.is_finite());
     }
 
     #[test]

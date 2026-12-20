@@ -481,6 +481,12 @@ impl std::fmt::Debug for RouterBackend {
             .finish()
     }
 }
+impl RouterBackend {
+    /// Provider endpoints in failover order (for `doctor`/diagnostics; contains no keys).
+    pub fn endpoints(&self) -> Vec<String> {
+        self.backends.iter().map(|b| b.endpoint().to_string()).collect()
+    }
+}
 impl BrainBackend for RouterBackend {
     fn endpoint(&self) -> &str {
         self.backends
@@ -853,6 +859,7 @@ mod tests {
             ],
         };
         assert_eq!(router.endpoint(), "first");
+        assert_eq!(router.endpoints(), vec!["first", "second"]);
         let actions = router.plan("task", "{}").unwrap();
         assert_eq!(actions.len(), 1);
         assert_eq!(actions[0].x, Some(1.0));
@@ -880,6 +887,7 @@ mod tests {
     fn router_empty_endpoint() {
         let router = RouterBackend { backends: vec![] };
         assert_eq!(router.endpoint(), "router");
+        assert!(router.endpoints().is_empty());
         assert!(router.plan("task", "{}").is_err());
     }
 
