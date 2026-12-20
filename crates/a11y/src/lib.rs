@@ -382,11 +382,8 @@ mod t {
     }
     #[test]
     fn uia_smoke_env_gated() {
-        if std::env::var_os("OPEN_SKYDRIVE_TEST_UIA").is_none() {
-            return;
-        }
         #[cfg(windows)]
-        {
+        if std::env::var_os("OPEN_SKYDRIVE_TEST_UIA").is_some() {
             let p = WinUiaProvider::new();
             let snap = p.snapshot_result().expect("UIA snapshot ok");
             assert!(!snap.is_empty());

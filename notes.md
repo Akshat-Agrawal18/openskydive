@@ -282,7 +282,15 @@ Commits: `27f9b4e` fix(actuator) · `5075052` refactor(bench,brain) ·
   `run --task "open notepad"` prints `[prefetch] 1 speculative actions…`
   then typed Ollama-refused error, exit 1. `--live` still never executed
   (confirm-prompt path covered by parser unit test + compile, not a live
-  smoke — deliberate). Cross-target clippy verdict = CI run of `26a879e`.
+  smoke — deliberate). Cross-target clippy verdict = CI run of `26a879e`:
+  first run **red** — fmt job caught unformatted 3.1a/b edits (disk had been
+  formatted but never committed) and linux clippy caught `needless_return`
+  in the three env-gated smoke tests (early-return is only “unneeded” where
+  the following block is `cfg(windows)`-only). Both fixed follow-up
+  (`style:` fmt commit + gated-`if` restructure in a11y/capture/overlay,
+  semantics preserved, gated smokes re-verified); linux-target clippy
+  `-D warnings` on the 8 pure crates re-run locally green (brain/cli need
+  CI's cc for `ring`). The new gate caught real defects on first use.
 
 ---
 

@@ -291,12 +291,9 @@ mod t {
     }
     #[test]
     fn grab_smoke_env_gated() {
-        if std::env::var_os("OPEN_SKYDRIVE_TEST_GRAB").is_none() {
-            return;
-        }
         // Only run on Windows in a desktop session.
         #[cfg(windows)]
-        {
+        if std::env::var_os("OPEN_SKYDRIVE_TEST_GRAB").is_some() {
             let cap = WinGdiCapture;
             let frame = cap.grab().expect("grab ok");
             assert!(frame.w > 0 && frame.h > 0);

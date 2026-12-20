@@ -277,11 +277,8 @@ mod t {
     }
     #[test]
     fn win_overlay_env_gated() {
-        if std::env::var_os("OPEN_SKYDRIVE_TEST_OVERLAY").is_none() {
-            return;
-        }
         #[cfg(windows)]
-        {
+        if std::env::var_os("OPEN_SKYDRIVE_TEST_OVERLAY").is_some() {
             let mut o = WinOverlay::new().expect("overlay new ok");
             o.push(OverlayEvent::Caption("hi".into()));
             o.push(OverlayEvent::Highlight {
@@ -295,7 +292,7 @@ mod t {
             assert_eq!(o.events.len(), 3);
         }
         #[cfg(not(windows))]
-        {
+        if std::env::var_os("OPEN_SKYDRIVE_TEST_OVERLAY").is_some() {
             assert!(WinOverlay::new().is_err());
         }
     }
