@@ -108,7 +108,8 @@ allow_apps = []
   destructive intents (`rm -rf` family, `drop table`, `format c:`, …),
   denylisted domains/apps, active hard-stop.
 - **Tier 2 (confirm):** pay/checkout, send, delete, public-share targets.
-  CLI prints `CONFIRM-SKIP … (wire HUD confirm to proceed)` in dry-run.
+  Dry-run prints `CONFIRM-SKIP …` and never dispatches; `--live` prompts
+  `y`/`yes` per action (anything else, EOF included, skips — fail-closed).
 - **Physical override:** Esc+Esc (within 500ms) or pointer delta >5px aborts;
   mouse/keyboard from the real user always wins.
 - **Dry-run default:** `run` without `--live` dispatches to `DryRunActuator`

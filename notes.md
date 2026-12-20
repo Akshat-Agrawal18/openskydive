@@ -227,8 +227,62 @@ not `Option<>`, `CoCreateInstance(&CUIAutomation,…)` not `::new()`,
 | `feat(bench):` | 5 (bench half) |
 | `feat(cli):` | 6 + 7 |
 | `docs:` | 8 (incl. this file) |
+| `fix(actuator):` | 3.1a |
+| `refactor(bench,brain):` | 3.1b |
+| `feat(cli):` | 3.1c |
+| `ci:` | 3.1d |
+| `docs:` (Phase 3.1 entry) | 3.1e |
 
 Exact hashes: `git log --oneline`.
+
+## Phase 3.1 — fix+improve pass (2026-12-20, same day)
+
+Gap-hunt against the Phase-3 honest-remaining list + CI annotations.
+Commits: `27f9b4e` fix(actuator) · `5075052` refactor(bench,brain) ·
+`8699a72` feat(cli) · `26a879e` ci · docs commit after this entry.
+
+- **3.1a `GuardedActuator` validates first** (`fix(actuator)`): model-emitted
+  NaN/missing-coordinate actions previously reached guardrails + inner
+  actuator unchecked. Both `dispatch` and `dispatch_confirmed` now reject
+  `invalid-action:…` before anything else; inner never called. +1 test.
+- **3.1b Honest naming + router introspection** (`refactor(bench,brain)`):
+  `BenchResult.cpm` → `checks_per_min` (it was guardrail-check throughput;
+  ARCH §4 action-CPM target remains unmeasured — CLI label already corrected
+  in Phase 3, field name lied until now). `RouterBackend::endpoints()`
+  exposes the failover chain (no keys) for `doctor`.
+- **3.1c CLI wiring completed** (`feat(cli)`):
+  - *Prefetch* (ARCH §7) was implemented in brain but never called by the
+    CLI. Now computed before `plan`, printed, and dispatched first
+    (tagged `[prefetch]`/`[plan]`/`[demo]`) through the same guard; if the
+    plan then fails, exit 1 with nothing dispatched — prefetch is not
+    executed on a failed plan (one-shot CLI has no concurrent speaker).
+  - *Live confirm prompt*: Tier-2 confirms were dead ends
+    (`CONFIRM-SKIP … wire HUD`). Dry-run still never dispatches confirms;
+    `--live` now prompts per action (`y`/`yes` only, fail-closed on
+    EOF/error/other — pure parser unit-tested) then `dispatch_confirmed`.
+  - *Windows overlay hook*: `run` was headless-only despite `WinOverlay`
+    existing. On Windows it now creates the overlay, pushes Caption +
+    Highlight, pushes Stop at the end; failure degrades to headless with a
+    printed note. (Import is `cfg(windows)`-gated — caught pre-CI because
+    Linux/macOS clippy `-D warnings` would flag it unused.)
+  - *Doctor probes*: router chain (`a -> b -> …`) instead of first endpoint
+    only; capture probe now grabs twice 50 ms apart and prints dirty-rect
+    count/area (`CpuDiff::dirty_rects_rgba` on real frames).
+- **3.1d CI** (`ci`): `actions/checkout@v4` → `v5` (Node 20 deprecation
+  annotation on every job of the Phase-3.1-predecessor runs); added
+  per-target `cargo clippy … -- -D warnings` so CONTRIBUTING's “clippy
+  clean” claim is enforced on all three OSes, not just locally on Windows.
+- **Evidence:** `cargo test --workspace` → **85 passed** (actuator 5,
+  cli 7 — confirm-parser test added; +2 over Phase 3). Clippy windows
+  clean. Smokes: `bench 200` exit 0; `doctor` exit 0 with
+  `[brain] router chain=http://127.0.0.1:11434`,
+  `[capture] diff_50ms rects=0 dirty_area=0`, `[a11y] ok nodes=1072`;
+  demo `run` exit 0 with `[overlay] windows overlay=created`,
+  `allow [demo] Click -> dispatched (dry-run)`, `notes=run-notes.md`;
+  `run --task "open notepad"` prints `[prefetch] 1 speculative actions…`
+  then typed Ollama-refused error, exit 1. `--live` still never executed
+  (confirm-prompt path covered by parser unit test + compile, not a live
+  smoke — deliberate). Cross-target clippy verdict = CI run of `26a879e`.
 
 ---
 
@@ -237,8 +291,9 @@ Exact hashes: `git log --oneline`.
 - macOS runtime backends (ScreenCaptureKit / AX / CGEvent) — not implemented;
   Linux runtime (PipeWire-portal / AT-SPI2 / uinput) — not implemented.
   Both are typed-error stubs today; CI type-checks only.
-- Tier-2 confirm has no HUD/biometric wiring: CLI skips confirm-required
-  actions safely (dry-run and live alike) instead of prompting.
+- Tier-2 confirm: dry-run skips safely; `--live` prompts on stdin
+  (fail-closed parser, Phase 3.1c). HUD-overlay/biometric confirm still
+  not wired — the overlay shows events but does not collect answers.
 - Transport: serde JSON wire exists; shared-memory ring + WebRTC/WS (§3)
   not implemented. SQLite in `store` not implemented (scratchpad + heap).
 - Overlay paint is minimal (rects + caption); canvas drawing unimplemented.
