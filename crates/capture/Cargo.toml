@@ -1,0 +1,11 @@
+[package]
+name = "open-skydive-capture"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+open-skydive-ipc = { path = "../ipc" }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging"] }
