@@ -1,6 +1,8 @@
 use open_skydive_actuator::{Actuator, DryRunActuator, GuardedActuator};
 use open_skydive_guardrails::{Ctx, Guardrails, Policy};
 use open_skydive_ipc::{A11yNode, Action, Verb};
+#[cfg(windows)]
+use open_skydive_overlay::WinOverlay;
 use open_skydive_overlay::{HeadlessOverlay, Overlay, OverlayEvent};
 use open_skydive_store::{Store, Task};
 use serde::Deserialize;
@@ -12,7 +14,7 @@ use open_skydive_a11y::WinUiaProvider;
 #[cfg(windows)]
 use open_skydive_actuator::WinSendInput;
 #[cfg(windows)]
-use open_skydive_capture::{ScreenCapture, WinGdiCapture};
+use open_skydive_capture::{CpuDiff, ScreenCapture, WinGdiCapture};
 
 use open_skydive_brain::BrainBackend;
 
@@ -195,17 +197,41 @@ fn doctor_cmd() -> i32 {
     }
     print_provider_summary();
     match open_skydive_brain::from_env() {
-        Ok(backend) => println!(
-            "[brain] router configured (endpoint={})",
-            backend.endpoint()
-        ),
+        Ok(backend) => {
+            let chain = backend.endpoints();
+            if chain.is_empty() {
+                println!("[brain] router configured (empty chain)");
+            } else {
+                println!("[brain] router chain={}", chain.join(" -> "));
+            }
+        }
         Err(e) => println!("[brain] no brain configured: {e}"),
     }
     #[cfg(windows)]
     {
         let cap = WinGdiCapture;
         match cap.grab() {
-            Ok(frame) => println!("[capture] ok {}x{}", frame.w, frame.h),
+            Ok(frame) => {
+                println!("[capture] ok {}x{}", frame.w, frame.h);
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                match cap.grab() {
+                    Ok(frame2) => {
+                        let rects = CpuDiff.dirty_rects_rgba(
+                            &frame.rgba,
+                            &frame2.rgba,
+                            frame.w as usize,
+                            frame.h as usize,
+                        );
+                        let dirty: f64 = rects.iter().map(|r| r.area()).sum();
+                        println!(
+                            "[capture] diff_50ms rects={} dirty_area={:.0}",
+                            rects.len(),
+                            dirty.abs()
+                        );
+                    }
+                    Err(e) => println!("[capture] second grab error: {e}"),
+                }
+            }
             Err(e) => println!("[capture] error: {e}"),
         }
     }
@@ -357,6 +383,25 @@ fn snapshot_nodes() -> Vec<A11yNode> {
     }
 }
 
+/// Pure parser for the live-mode confirm prompt: only explicit y/yes dispatch.
+fn parse_confirm_answer(s: &str) -> bool {
+    matches!(s.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+}
+
+/// Live mode only: ask the human before dispatching a confirm-gated action.
+/// Any read error or non-yes answer = skip (fail closed).
+fn prompt_confirm(action: &Action, err: &str) -> bool {
+    println!(
+        "  CONFIRM [{:?}] {err}\n  type y to dispatch, anything else skips:",
+        action.verb
+    );
+    let mut line = String::new();
+    match std::io::stdin().read_line(&mut line) {
+        Ok(_) => parse_confirm_answer(&line),
+        Err(_) => false,
+    }
+}
+
 fn run_cmd(args: &[String]) -> i32 {
     let opts = match parse_run_args(args) {
         Ok(o) => o,
@@ -386,10 +431,18 @@ fn run_cmd(args: &[String]) -> i32 {
     open_skydive_a11y::flatten(&nodes, &mut flat);
     println!("[a11y] roots={} flattened={}", nodes.len(), flat.len());
 
-    // [brain]
+    // [brain] speculative prefetch runs before the plan (ARCH s7)
+    let mut prefetch_actions: Vec<Action> = Vec::new();
     let actions: Vec<Action> = if let Some(task_text) = &task {
         match open_skydive_brain::from_env() {
             Ok(backend) => {
+                prefetch_actions = backend.prefetch(task_text);
+                if !prefetch_actions.is_empty() {
+                    println!(
+                        "[prefetch] {} speculative actions (dispatched first on plan success, guarded)",
+                        prefetch_actions.len()
+                    );
+                }
                 let a11y_json = serde_json::to_string(&nodes).unwrap_or_default();
                 match backend.plan(task_text, &a11y_json) {
                     Ok(a) => {
@@ -427,6 +480,29 @@ fn run_cmd(args: &[String]) -> i32 {
         });
     }
     println!("[overlay] events={}", overlay.events.len());
+    #[cfg(windows)]
+    let mut win_overlay = match WinOverlay::new() {
+        Ok(mut o) => {
+            o.push(OverlayEvent::Caption(
+                task.clone().unwrap_or_else(|| "demo".to_string()),
+            ));
+            if let Some(first) = actions.first() {
+                o.push(OverlayEvent::Highlight {
+                    x: first.x.unwrap_or(0.0),
+                    y: first.y.unwrap_or(0.0),
+                    w: 0.0,
+                    h: 0.0,
+                    label: format!("{:?}", first.verb),
+                });
+            }
+            println!("[overlay] windows overlay=created");
+            Some(o)
+        }
+        Err(e) => {
+            println!("[overlay] windows overlay unavailable: {e}");
+            None
+        }
+    };
 
     // [guard]
     let guard = Arc::new(Guardrails::new(policy));
@@ -436,24 +512,48 @@ fn run_cmd(args: &[String]) -> i32 {
             let mut guarded = GuardedActuator::new($inner, guard.clone(), Ctx::default());
             let (mut allowed, mut confirmed, mut blocked, mut errors) =
                 (0usize, 0usize, 0usize, 0usize);
-            for action in &actions {
+            let plan_tag = if task.is_some() { "plan" } else { "demo" };
+            let tagged: Vec<(&str, &Action)> = prefetch_actions
+                .iter()
+                .map(|a| ("prefetch", a))
+                .chain(actions.iter().map(|a| (plan_tag, a)))
+                .collect();
+            for (tag, action) in tagged {
                 guarded.ctx = ctx_for(action, &nodes);
                 match guarded.dispatch(action) {
                     Ok(()) => {
                         allowed += 1;
-                        println!("  allow {:?} -> dispatched ({mode})", action.verb);
+                        println!("  allow [{tag}] {:?} -> dispatched ({mode})", action.verb);
                     }
                     Err(e) if e.starts_with("confirm-required:") => {
-                        confirmed += 1;
-                        println!("  CONFIRM-SKIP {e} (wire HUD confirm to proceed)");
+                        if live && prompt_confirm(action, &e) {
+                            match guarded.dispatch_confirmed(action) {
+                                Ok(()) => {
+                                    allowed += 1;
+                                    println!(
+                                        "  allow [{tag}] {:?} -> dispatched ({mode}, confirmed by user)",
+                                        action.verb
+                                    );
+                                }
+                                Err(e2) => {
+                                    errors += 1;
+                                    println!("  ERROR [{tag}] {e2}");
+                                }
+                            }
+                        } else {
+                            confirmed += 1;
+                            println!(
+                                "  CONFIRM-SKIP [{tag}] {e} (dry-run never dispatches confirms; --live prompts)"
+                            );
+                        }
                     }
                     Err(e) if e.starts_with("blocked:") => {
                         blocked += 1;
-                        println!("  BLOCK {e}");
+                        println!("  BLOCK [{tag}] {e}");
                     }
                     Err(e) => {
                         errors += 1;
-                        println!("  ERROR {e}");
+                        println!("  ERROR [{tag}] {e}");
                     }
                 }
             }
@@ -473,6 +573,11 @@ fn run_cmd(args: &[String]) -> i32 {
     } else {
         dispatch_all!(DryRunActuator::default())
     };
+
+    #[cfg(windows)]
+    if let Some(o) = &mut win_overlay {
+        o.push(OverlayEvent::Stop);
+    }
 
     // [store]
     let notes_path = opts
@@ -669,5 +774,17 @@ mod tests {
         }
         assert!(lines.contains(&"OPENAI_API_KEY=set".to_string()));
         assert!(lines.contains(&"ANTHROPIC_API_KEY=unset".to_string()));
+    }
+
+    #[test]
+    fn confirm_answer_parser_fails_closed() {
+        assert!(parse_confirm_answer("y"));
+        assert!(parse_confirm_answer("Y"));
+        assert!(parse_confirm_answer("yes"));
+        assert!(parse_confirm_answer(" YES "));
+        assert!(!parse_confirm_answer(""));
+        assert!(!parse_confirm_answer("n"));
+        assert!(!parse_confirm_answer("yeah"));
+        assert!(!parse_confirm_answer("yess"));
     }
 }
