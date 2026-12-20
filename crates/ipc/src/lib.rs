@@ -1,0 +1,514 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verb {
+    Click,
+    Drag,
+    Move,
+    Scroll,
+    Type,
+    Press,
+    Hotkey,
+    Paste,
+    Wait,
+    Screenshot,
+    Launch,
+    Spotlight,
+    SpaceLeft,
+    SpaceRight,
+    Canvas,
+    Confirm,
+    Hangup,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Action {
+    pub verb: Verb,
+    #[serde(default)]
+    pub x: Option<f64>,
+    #[serde(default)]
+    pub y: Option<f64>,
+    #[serde(default)]
+    pub x2: Option<f64>,
+    #[serde(default)]
+    pub y2: Option<f64>,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub keys: Vec<String>,
+    #[serde(default)]
+    pub ms: Option<u64>,
+    #[serde(default)]
+    pub target_id: Option<String>,
+}
+impl Action {
+    pub fn new(verb: Verb) -> Self {
+        Self {
+            verb,
+            x: None,
+            y: None,
+            x2: None,
+            y2: None,
+            text: None,
+            keys: vec![],
+            ms: None,
+            target_id: None,
+        }
+    }
+    pub fn click(x: f64, y: f64) -> Self {
+        let mut a = Self::new(Verb::Click);
+        a.x = Some(x);
+        a.y = Some(y);
+        a
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        for (name, v) in [
+            ("x", self.x),
+            ("y", self.y),
+            ("x2", self.x2),
+            ("y2", self.y2),
+        ] {
+            if let Some(v) = v {
+                if !v.is_finite() {
+                    return Err(format!("{name} must be finite (got {v})"));
+                }
+            }
+        }
+        if let Some(ms) = self.ms {
+            if ms > 60_000 {
+                return Err(format!("ms must be <= 60000 (got {ms})"));
+            }
+        }
+        match self.verb {
+            Verb::Click => {
+                if self.x.is_none() {
+                    return Err("click: missing x coordinate".to_string());
+                }
+                if self.y.is_none() {
+                    return Err("click: missing y coordinate".to_string());
+                }
+            }
+            Verb::Drag => {
+                if self.x.is_none() {
+                    return Err("drag: missing x coordinate".to_string());
+                }
+                if self.y.is_none() {
+                    return Err("drag: missing y coordinate".to_string());
+                }
+                if self.x2.is_none() {
+                    return Err("drag: missing x2 coordinate".to_string());
+                }
+                if self.y2.is_none() {
+                    return Err("drag: missing y2 coordinate".to_string());
+                }
+            }
+            Verb::Type => {
+                if self.text.as_deref().is_none_or(|t| t.is_empty()) {
+                    return Err("type: text is required and must be non-empty".to_string());
+                }
+            }
+            Verb::Paste => {
+                if self.text.as_deref().is_none_or(|t| t.is_empty()) {
+                    return Err("paste: text is required and must be non-empty".to_string());
+                }
+            }
+            Verb::Hotkey => {
+                if self.keys.is_empty() {
+                    return Err("hotkey: keys must be non-empty".to_string());
+                }
+            }
+            Verb::Press if self.keys.is_empty() => {
+                return Err("press: keys must be non-empty".to_string());
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).expect("Action serialization must not fail")
+    }
+
+    pub fn from_json(s: &str) -> Result<Self, String> {
+        serde_json::from_str(s).map_err(|e| e.to_string())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Rect {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+impl Rect {
+    pub fn area(&self) -> f64 {
+        self.w.max(0.0) * self.h.max(0.0)
+    }
+
+    pub fn union(&self, o: &Rect) -> Rect {
+        let x = self.x.min(o.x);
+        let y = self.y.min(o.y);
+        let x2 = (self.x + self.w.max(0.0)).max(o.x + o.w.max(0.0));
+        let y2 = (self.y + self.h.max(0.0)).max(o.y + o.h.max(0.0));
+        Rect {
+            x,
+            y,
+            w: x2 - x,
+            h: y2 - y,
+        }
+    }
+
+    pub fn intersects(&self, o: &Rect) -> bool {
+        if self.w < 0.0 || self.h < 0.0 || o.w < 0.0 || o.h < 0.0 {
+            return false;
+        }
+        self.x <= o.x + o.w
+            && o.x <= self.x + self.w
+            && self.y <= o.y + o.h
+            && o.y <= self.y + self.h
+    }
+
+    pub fn contains_point(&self, x: f64, y: f64) -> bool {
+        if self.w < 0.0 || self.h < 0.0 {
+            return false;
+        }
+        x >= self.x && x <= self.x + self.w && y >= self.y && y <= self.y + self.h
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct A11yNode {
+    pub id: String,
+    pub role: String,
+    pub name: Option<String>,
+    pub value: Option<String>,
+    pub rect: Rect,
+    pub enabled: bool,
+    pub secure: bool,
+    pub actions: Vec<String>,
+    pub children: Vec<A11yNode>,
+}
+impl A11yNode {
+    pub fn find_by_id(&self, id: &str) -> Option<&A11yNode> {
+        if self.id == id {
+            return Some(self);
+        }
+        self.children.iter().find_map(|c| c.find_by_id(id))
+    }
+
+    pub fn subtree_has_secure(&self) -> bool {
+        self.secure || self.children.iter().any(|c| c.subtree_has_secure())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FrameMeta {
+    pub seq: u64,
+    pub ts_us: u64,
+    pub dirty: Vec<Rect>,
+    pub keyframe: bool,
+    pub a11y_delta: Vec<A11yNode>,
+}
+impl FrameMeta {
+    pub const KEYFRAME_DIRTY_FRACTION: f64 = 0.35;
+
+    pub fn needs_keyframe(&self, frame_w: f64, frame_h: f64) -> bool {
+        if self.keyframe {
+            return true;
+        }
+        let frame_area = frame_w * frame_h;
+        if frame_area <= 0.0 {
+            return false;
+        }
+        let dirty_area: f64 = self.dirty.iter().map(Rect::area).sum();
+        dirty_area >= Self::KEYFRAME_DIRTY_FRACTION * frame_area
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Decision {
+    Allow,
+    Block,
+    Confirm,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GuardVerdict {
+    pub decision: Decision,
+    pub reason: Option<String>,
+    pub rule: Option<String>,
+}
+impl GuardVerdict {
+    pub fn allow() -> Self {
+        Self {
+            decision: Decision::Allow,
+            reason: None,
+            rule: None,
+        }
+    }
+    pub fn block(rule: &str, reason: &str) -> Self {
+        Self {
+            decision: Decision::Block,
+            reason: Some(reason.into()),
+            rule: Some(rule.into()),
+        }
+    }
+    pub fn confirm(rule: &str, reason: &str) -> Self {
+        Self {
+            decision: Decision::Confirm,
+            reason: Some(reason.into()),
+            rule: Some(rule.into()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(id: &str, secure: bool, children: Vec<A11yNode>) -> A11yNode {
+        A11yNode {
+            id: id.into(),
+            role: "button".into(),
+            name: None,
+            value: None,
+            rect: Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 10.0,
+                h: 10.0,
+            },
+            enabled: true,
+            secure,
+            actions: vec![],
+            children,
+        }
+    }
+
+    #[test]
+    fn serde_round_trip_action_click() {
+        let a = Action::click(10.0, 20.0);
+        let json = a.to_json();
+        assert!(json.contains("\"click\""), "{json}");
+        assert_eq!(Action::from_json(&json), Ok(a));
+    }
+
+    #[test]
+    fn verb_wire_strings() {
+        assert_eq!(
+            serde_json::to_string(&Verb::SpaceLeft).unwrap(),
+            "\"space_left\""
+        );
+        assert_eq!(
+            serde_json::to_string(&Verb::SpaceRight).unwrap(),
+            "\"space_right\""
+        );
+        assert_eq!(serde_json::to_string(&Verb::Hotkey).unwrap(), "\"hotkey\"");
+        assert_eq!(serde_json::to_string(&Verb::Click).unwrap(), "\"click\"");
+        assert_eq!(
+            serde_json::from_str::<Verb>("\"space_left\"").unwrap(),
+            Verb::SpaceLeft
+        );
+    }
+
+    #[test]
+    fn validate_pass_cases() {
+        assert!(Action::click(1.0, 2.0).validate().is_ok());
+        let mut t = Action::new(Verb::Type);
+        t.text = Some("hello".into());
+        assert!(t.validate().is_ok());
+        let mut h = Action::new(Verb::Hotkey);
+        h.keys = vec!["ctrl".into(), "c".into()];
+        assert!(h.validate().is_ok());
+        let mut d = Action::click(0.0, 0.0);
+        d.verb = Verb::Drag;
+        d.x2 = Some(5.0);
+        d.y2 = Some(6.0);
+        assert!(d.validate().is_ok());
+        let mut w = Action::new(Verb::Wait);
+        w.ms = Some(60_000);
+        assert!(w.validate().is_ok());
+    }
+
+    #[test]
+    fn validate_fail_cases() {
+        // NaN coord
+        let e = Action::click(f64::NAN, 0.0).validate().unwrap_err();
+        assert!(e.contains("finite"), "{e}");
+        // click missing y
+        let mut c = Action::new(Verb::Click);
+        c.x = Some(1.0);
+        let e = c.validate().unwrap_err();
+        assert!(e.contains("click") && e.contains('y'), "{e}");
+        // type empty text
+        let mut t = Action::new(Verb::Type);
+        t.text = Some(String::new());
+        let e = t.validate().unwrap_err();
+        assert!(e.contains("type") && e.contains("text"), "{e}");
+        let t2 = Action::new(Verb::Type);
+        assert!(t2.validate().unwrap_err().contains("type"));
+        // hotkey no keys
+        let e = Action::new(Verb::Hotkey).validate().unwrap_err();
+        assert!(e.contains("hotkey") && e.contains("keys"), "{e}");
+        // extras: press no keys, drag missing x2, ms too large, infinite coord
+        assert!(Action::new(Verb::Press).validate().is_err());
+        let mut d = Action::click(0.0, 0.0);
+        d.verb = Verb::Drag;
+        assert!(d.validate().unwrap_err().contains("x2"));
+        let mut w = Action::new(Verb::Wait);
+        w.ms = Some(60_001);
+        assert!(w.validate().unwrap_err().contains("ms"));
+        let mut p = Action::new(Verb::Paste);
+        p.text = Some("x".into());
+        p.x = Some(f64::INFINITY);
+        assert!(p.validate().unwrap_err().contains("finite"));
+    }
+
+    #[test]
+    fn rect_union_intersects_contains() {
+        let a = Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 10.0,
+            h: 10.0,
+        };
+        let b = Rect {
+            x: 5.0,
+            y: 20.0,
+            w: 10.0,
+            h: 10.0,
+        };
+        assert_eq!(
+            a.union(&b),
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 15.0,
+                h: 30.0
+            }
+        );
+        assert!(a.intersects(&Rect {
+            x: 5.0,
+            y: 5.0,
+            w: 10.0,
+            h: 10.0
+        }));
+        assert!(!a.intersects(&Rect {
+            x: 20.0,
+            y: 20.0,
+            w: 10.0,
+            h: 10.0
+        }));
+        assert!(a.contains_point(0.0, 0.0));
+        assert!(a.contains_point(10.0, 10.0));
+        assert!(a.contains_point(5.0, 5.0));
+        assert!(!a.contains_point(10.5, 5.0));
+        let neg = Rect {
+            x: 0.0,
+            y: 0.0,
+            w: -10.0,
+            h: 10.0,
+        };
+        assert!(!neg.contains_point(0.0, 0.0));
+        assert!(!neg.intersects(&a));
+    }
+
+    #[test]
+    fn a11y_find_by_id_nested_and_secure() {
+        let tree = node(
+            "root",
+            false,
+            vec![
+                node("a", false, vec![node("deep", true, vec![])]),
+                node("b", false, vec![]),
+            ],
+        );
+        assert_eq!(tree.find_by_id("root").map(|n| n.id.as_str()), Some("root"));
+        assert_eq!(tree.find_by_id("deep").map(|n| n.id.as_str()), Some("deep"));
+        assert_eq!(tree.find_by_id("a").map(|n| n.id.as_str()), Some("a"));
+        assert!(tree.find_by_id("missing").is_none());
+        assert!(tree.subtree_has_secure());
+        let plain = node("root", false, vec![node("a", false, vec![])]);
+        assert!(!plain.subtree_has_secure());
+        assert!(node("s", true, vec![]).subtree_has_secure());
+    }
+
+    #[test]
+    fn needs_keyframe_threshold() {
+        assert_eq!(FrameMeta::KEYFRAME_DIRTY_FRACTION, 0.35);
+        let mk = |dirty: Vec<Rect>, keyframe: bool| FrameMeta {
+            seq: 1,
+            ts_us: 0,
+            dirty,
+            keyframe,
+            a11y_delta: vec![],
+        };
+        // frame 100x100 = 10000, threshold 3500
+        let below = mk(
+            vec![Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 34.0,
+                h: 100.0,
+            }],
+            false,
+        );
+        assert!(!below.needs_keyframe(100.0, 100.0));
+        let at = mk(
+            vec![Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 35.0,
+                h: 100.0,
+            }],
+            false,
+        );
+        assert!(at.needs_keyframe(100.0, 100.0));
+        let above = mk(
+            vec![
+                Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 20.0,
+                    h: 100.0,
+                },
+                Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 20.0,
+                    h: 100.0,
+                },
+            ],
+            false,
+        );
+        assert!(above.needs_keyframe(100.0, 100.0));
+        // keyframe flag alone
+        assert!(mk(vec![], true).needs_keyframe(100.0, 100.0));
+        // non-positive frame area -> flag only
+        assert!(!below.needs_keyframe(0.0, 100.0));
+        assert!(!below.needs_keyframe(100.0, 0.0));
+        assert!(!below.needs_keyframe(-1.0, 100.0));
+        assert!(mk(vec![], true).needs_keyframe(0.0, 0.0));
+    }
+
+    #[test]
+    fn from_json_minimal_model_output() {
+        // Models emit minimal JSON; absent fields must default, not error.
+        let a = Action::from_json(r#"{"verb":"click","x":10,"y":20}"#).unwrap();
+        assert_eq!(a, Action::click(10.0, 20.0));
+        let t = Action::from_json(r#"{"verb":"type","text":"hi"}"#).unwrap();
+        assert_eq!(t.verb, Verb::Type);
+        assert_eq!(t.text.as_deref(), Some("hi"));
+        assert!(t.keys.is_empty() && t.x.is_none() && t.ms.is_none());
+    }
+
+    #[test]
+    fn from_json_error_is_string() {
+        assert!(Action::from_json("not json").is_err());
+        assert!(Action::from_json("{}").is_err());
+    }
+}
