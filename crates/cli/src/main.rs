@@ -67,7 +67,7 @@ commands:\n\
   serve [--addr ADDR] [--live] [--config PATH]\n\
                            NDJSON server: one Action or {\"action\":...,\"confirmed\":bool} per line -> verdict JSON\n\
                            dry-run by default; --live sends real input (windows only)\n\
-  help                     show this help\n\
+  history [--notes PATH] [--limit N]\n                           print recorded runs newest-first from the store db (default limit 20)\n  help                     show this help\n\
 flags:\n\
   --live                   dispatch real input instead of dry-run (windows only)\n\
   --addr ADDR              serve listen address (default: 127.0.0.1:4319)\n\
@@ -499,6 +499,118 @@ fn prompt_confirm(action: &Action, err: &str) -> bool {
     }
 }
 
+/// Notes path resolution shared by run/history: explicit flag wins, then
+/// $OPEN_SKYDRIVE_NOTES (non-empty), else ./run-notes.md (never the tracked
+/// root notes.md dev log).
+fn resolve_notes_path(explicit: Option<&str>) -> String {
+    if let Some(p) = explicit {
+        return p.to_string();
+    }
+    std::env::var("OPEN_SKYDRIVE_NOTES")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "run-notes.md".to_string())
+}
+
+#[derive(Debug)]
+struct HistoryOpts {
+    notes: Option<String>,
+    limit: usize,
+}
+
+fn parse_history_args(args: &[String]) -> Result<HistoryOpts, i32> {
+    let mut opts = HistoryOpts {
+        notes: None,
+        limit: 20,
+    };
+    let usage_err = |msg: &str| -> i32 {
+        eprintln!("{msg}\n{}", usage());
+        2
+    };
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        let inline_val = |flag: &str| -> Option<String> {
+            a.strip_prefix(&format!("{flag}=")).map(|s| s.to_string())
+        };
+        if a == "--notes" || inline_val("--notes").is_some() {
+            if let Some(v) = inline_val("--notes") {
+                opts.notes = Some(v);
+            } else {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => opts.notes = Some(v.clone()),
+                    None => return Err(usage_err("usage: --notes requires PATH")),
+                }
+            }
+        } else if a == "--limit" || inline_val("--limit").is_some() {
+            let v = if let Some(v) = inline_val("--limit") {
+                v
+            } else {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => v.clone(),
+                    None => return Err(usage_err("usage: --limit requires N")),
+                }
+            };
+            match v.parse::<usize>() {
+                Ok(n) => opts.limit = n,
+                Err(_) => return Err(usage_err(&format!("usage: --limit bad n: {v}"))),
+            }
+        } else {
+            return Err(usage_err(&format!("unknown flag: {a}")));
+        }
+        i += 1;
+    }
+    Ok(opts)
+}
+
+/// Newest-first is the store's history() order; format is display-only.
+fn format_history(records: &[RunRecord]) -> Vec<String> {
+    records
+        .iter()
+        .map(|r| {
+            format!(
+                "ts={} task={:?} allowed={} confirmed={} blocked={} errors={} live={}",
+                r.ts_unix, r.task, r.allowed, r.confirmed, r.blocked, r.errors, r.live
+            )
+        })
+        .collect()
+}
+
+fn history_cmd(args: &[String]) -> i32 {
+    let opts = match parse_history_args(args) {
+        Ok(o) => o,
+        Err(code) => return code,
+    };
+    let notes_path = resolve_notes_path(opts.notes.as_deref());
+    let store = Store::new(notes_path.clone());
+    let db = store
+        .db_path()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "<memory-only>".to_string());
+    match store.history(opts.limit) {
+        Ok(records) => {
+            if records.is_empty() {
+                println!("[history] no runs recorded notes={notes_path} db={db}");
+            } else {
+                println!(
+                    "[history] notes={notes_path} db={db} shown={}",
+                    records.len()
+                );
+                for line in format_history(&records) {
+                    println!("{line}");
+                }
+            }
+            0
+        }
+        Err(e) => {
+            println!("[history] unavailable: {e} notes={notes_path} db={db}");
+            0
+        }
+    }
+}
+
 fn run_cmd(args: &[String]) -> i32 {
     let opts = match parse_run_args(args) {
         Ok(o) => o,
@@ -700,15 +812,7 @@ fn run_cmd(args: &[String]) -> i32 {
     }
 
     // [store]
-    let notes_path = opts
-        .notes
-        .clone()
-        .or_else(|| {
-            std::env::var("OPEN_SKYDRIVE_NOTES")
-                .ok()
-                .filter(|s| !s.is_empty())
-        })
-        .unwrap_or_else(|| "run-notes.md".to_string());
+    let notes_path = resolve_notes_path(opts.notes.as_deref());
     let mut store = Store::new(notes_path.clone());
     let note = format!(
         "run task={:?} allowed={allowed} confirm={confirmed} blocked={blocked} live={live}",
@@ -975,6 +1079,7 @@ fn main() {
         Some("config") => config_cmd(&args[2..]),
         Some("run") => run_cmd(&args[2..]),
         Some("serve") => serve_cmd(&args[2..]),
+        Some("history") => history_cmd(&args[2..]),
         Some("help") | Some("-h") | Some("--help") => {
             println!("{}", usage());
             0
@@ -1132,6 +1237,51 @@ mod tests {
         }
         assert!(lines.contains(&"OPENAI_API_KEY=set".to_string()));
         assert!(lines.contains(&"ANTHROPIC_API_KEY=unset".to_string()));
+    }
+
+    #[test]
+    fn parse_history_args_forms() {
+        let d = parse_history_args(&[]).unwrap();
+        assert_eq!(d.limit, 20);
+        assert!(d.notes.is_none());
+        let a = parse_history_args(&[
+            "--notes".into(),
+            "x.md".into(),
+            "--limit".into(),
+            "5".into(),
+        ])
+        .unwrap();
+        assert_eq!(a.notes.as_deref(), Some("x.md"));
+        assert_eq!(a.limit, 5);
+        let b = parse_history_args(&["--notes=y.md".into(), "--limit=0".into()]).unwrap();
+        assert_eq!(b.notes.as_deref(), Some("y.md"));
+        assert_eq!(b.limit, 0);
+        assert_eq!(
+            parse_history_args(&["--limit".into(), "nope".into()]).unwrap_err(),
+            2
+        );
+        assert_eq!(parse_history_args(&["--notes".into()]).unwrap_err(), 2);
+        assert_eq!(parse_history_args(&["--wat".into()]).unwrap_err(), 2);
+    }
+
+    #[test]
+    fn format_history_lines() {
+        assert!(format_history(&[]).is_empty());
+        let recs = vec![RunRecord {
+            ts_unix: 42,
+            task: "demo".into(),
+            allowed: 2,
+            confirmed: 1,
+            blocked: 3,
+            errors: 0,
+            live: false,
+        }];
+        let lines = format_history(&recs);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("ts=42"), "line={}", lines[0]);
+        assert!(lines[0].contains("task=\"demo\""), "line={}", lines[0]);
+        assert!(lines[0].contains("blocked=3"), "line={}", lines[0]);
+        assert!(lines[0].contains("live=false"), "line={}", lines[0]);
     }
 
     #[test]
