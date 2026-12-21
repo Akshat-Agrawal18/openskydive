@@ -421,7 +421,10 @@ after CI on this HEAD is green. `--live` still never executed.
 
 Frontier-paradigm pass: iterative perceive-act loop and local IPC socket.
 Every commit pushed immediately. Chunks: `39cf6df` run loop · `3c2fa13`
-serve --unix · `4c24e5a` lockfile · `5b2004e` 0.5.0 bump · docs after.
+serve --unix · `4c24e5a` lockfile · `5b2004e` 0.5.0 bump · docs ·
+`26e7c6b` Cargo.toml table-order fix (macOS CI E0433: serde_json/toml had
+been stranded under the windows-target table; moved last, linux tree
+verified).
 
 - **Perceive-act loop** (`39cf6df`): `run --steps N` (1..=20, default 1 =
   prior behavior). Step 0 = snapshot+brain as before (prefetch included);
