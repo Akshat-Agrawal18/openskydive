@@ -66,7 +66,7 @@ commands:\n\
                            pipeline: config -> a11y -> brain -> overlay -> guard -> store\n\
                            dry-run by default; --live sends real input (windows only)\n\
                            --steps N: perceive-act loop iterations (1..=20, default 1); steps>0 send a11y delta to the brain\n\
-  serve [--addr ADDR] [--live] [--config PATH]\n\
+  serve [--addr ADDR | --unix PATH] [--live] [--config PATH]\n\
                            NDJSON server: one Action or {\"action\":...,\"confirmed\":bool} per line -> verdict JSON\n\
                            dry-run by default; --live sends real input (windows only)\n\
   history [--notes PATH] [--limit N]\n                           print recorded runs newest-first from the store db (default limit 20)\n  help                     show this help\n\
@@ -1062,8 +1062,11 @@ fn handle_line<A: Actuator>(line: &str, guarded: &mut GuardedActuator<A>, ctx: &
     }
 }
 
+#[derive(Debug)]
 struct ServeOpts {
     addr: String,
+    addr_explicit: bool,
+    unix: Option<String>,
     config: Option<String>,
     live: bool,
 }
@@ -1071,6 +1074,8 @@ struct ServeOpts {
 fn parse_serve_args(args: &[String]) -> Result<ServeOpts, i32> {
     let mut opts = ServeOpts {
         addr: "127.0.0.1:4319".to_string(),
+        addr_explicit: false,
+        unix: None,
         config: None,
         live: false,
     };
@@ -1087,6 +1092,7 @@ fn parse_serve_args(args: &[String]) -> Result<ServeOpts, i32> {
         if a == "--live" {
             opts.live = true;
         } else if a == "--addr" || inline_val("--addr").is_some() {
+            opts.addr_explicit = true;
             if let Some(v) = inline_val("--addr") {
                 opts.addr = v;
             } else {
@@ -1094,6 +1100,16 @@ fn parse_serve_args(args: &[String]) -> Result<ServeOpts, i32> {
                 match args.get(i) {
                     Some(v) => opts.addr = v.clone(),
                     None => return Err(usage_err("usage: --addr requires ADDR")),
+                }
+            }
+        } else if a == "--unix" || inline_val("--unix").is_some() {
+            if let Some(v) = inline_val("--unix") {
+                opts.unix = Some(v);
+            } else {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => opts.unix = Some(v.clone()),
+                    None => return Err(usage_err("usage: --unix requires PATH")),
                 }
             }
         } else if a == "--config" || inline_val("--config").is_some() {
@@ -1110,6 +1126,9 @@ fn parse_serve_args(args: &[String]) -> Result<ServeOpts, i32> {
             return Err(usage_err(&format!("unknown flag: {a}")));
         }
         i += 1;
+    }
+    if opts.unix.is_some() && opts.addr_explicit {
+        return Err(usage_err("usage: --addr and --unix are mutually exclusive"));
     }
     Ok(opts)
 }
@@ -1219,6 +1238,146 @@ fn serve_loop<A: Actuator>(
     0
 }
 
+/// Local-socket transports behind `serve --unix`: AF_UNIX on Unix,
+/// named pipe (as File) on Windows — std AF_UNIX on Windows is
+/// feature-unstable. Same NDJSON semantics via read_capped_line.
+#[cfg(unix)]
+type UnixListener = std::os::unix::net::UnixListener;
+
+trait DupStream: std::io::Read + std::io::Write {
+    fn dup_stream(&self) -> std::io::Result<Self>
+    where
+        Self: Sized;
+}
+#[cfg(unix)]
+impl DupStream for std::os::unix::net::UnixStream {
+    fn dup_stream(&self) -> std::io::Result<Self> {
+        self.try_clone()
+    }
+}
+impl DupStream for std::fs::File {
+    fn dup_stream(&self) -> std::io::Result<Self> {
+        self.try_clone()
+    }
+}
+
+fn handle_conn_stream<A: Actuator, S: DupStream>(
+    stream: S,
+    guarded: &mut GuardedActuator<A>,
+    ctx: &Ctx,
+) {
+    use std::io::BufReader;
+    let mut reader = match stream.dup_stream() {
+        Ok(s) => BufReader::new(s),
+        Err(_) => return,
+    };
+    let mut writer = stream;
+    loop {
+        match read_capped_line(&mut reader, SERVE_MAX_LINE_BYTES) {
+            LineRead::Eof => break,
+            LineRead::TooLarge => {
+                let resp = response_json(&ActionResponse::blocked(
+                    "line-too-large",
+                    "line exceeds 1048576 bytes",
+                ));
+                let _ = writeln!(writer, "{resp}");
+                let _ = writer.flush();
+                break;
+            }
+            LineRead::Line(line) => {
+                let t = line.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                let resp = handle_line(t, guarded, ctx);
+                if writeln!(writer, "{resp}").is_err() || writer.flush().is_err() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn serve_loop_unix<A: Actuator>(
+    listener: UnixListener,
+    guarded: &mut GuardedActuator<A>,
+    ctx: &Ctx,
+) -> i32 {
+    for stream in listener.incoming() {
+        match stream {
+            Ok(s) => {
+                let _ = s.set_read_timeout(Some(SERVE_IO_TIMEOUT));
+                let _ = s.set_write_timeout(Some(SERVE_IO_TIMEOUT));
+                handle_conn_stream(s, guarded, ctx)
+            }
+            Err(e) => eprintln!("[serve] accept error: {e}"),
+        }
+    }
+    0
+}
+
+/// Windows pipe name: full `\\.\pipe\...` passes through, bare label is
+/// suffixed under `\\.\pipe\`. Pure; unit-tested.
+#[cfg(any(windows, test))]
+fn pipe_full_name(label: &str) -> String {
+    if label.starts_with(r"\\.\pipe\") {
+        label.to_string()
+    } else {
+        format!(r"\\.\pipe\{label}")
+    }
+}
+
+#[cfg(windows)]
+fn serve_loop_pipe<A: Actuator>(label: &str, guarded: &mut GuardedActuator<A>, ctx: &Ctx) -> i32 {
+    use std::os::windows::io::FromRawHandle;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::GetLastError;
+    use windows::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
+    use windows::Win32::System::Pipes::{
+        ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_WAIT,
+    };
+    let full = pipe_full_name(label);
+    let wide: Vec<u16> = full.encode_utf16().chain(std::iter::once(0)).collect();
+    loop {
+        // One instance at a time (sequential accept, like the TCP loop);
+        // the File owns the handle and closing it ends the instance.
+        let handle = unsafe {
+            CreateNamedPipeW(
+                PCWSTR(wide.as_ptr()),
+                PIPE_ACCESS_DUPLEX,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                1,
+                65536,
+                65536,
+                0,
+                None,
+            )
+        };
+        if handle.is_invalid() {
+            eprintln!("[serve] CreateNamedPipeW {full} failed err={:?}", unsafe {
+                GetLastError()
+            });
+            return 1;
+        }
+        match unsafe { ConnectNamedPipe(handle, None) } {
+            Ok(()) => {}
+            Err(_) => {
+                // ERROR_PIPE_CONNECTED (535): client beat us to it — fine.
+                if unsafe { GetLastError() }.0 != 535 {
+                    eprintln!("[serve] ConnectNamedPipe failed err={:?}", unsafe {
+                        GetLastError()
+                    });
+                    let _f = unsafe { std::fs::File::from_raw_handle(handle.0 as _) };
+                    return 1;
+                }
+            }
+        }
+        let file = unsafe { std::fs::File::from_raw_handle(handle.0 as _) };
+        handle_conn_stream(file, guarded, ctx);
+    }
+}
+
 fn serve_cmd(args: &[String]) -> i32 {
     let opts = match parse_serve_args(args) {
         Ok(o) => o,
@@ -1231,6 +1390,52 @@ fn serve_cmd(args: &[String]) -> i32 {
             return 1;
         }
     };
+    if let Some(unix_path) = &opts.unix {
+        let guard = Arc::new(Guardrails::new(policy));
+        let ctx = Ctx::default();
+        #[cfg(windows)]
+        {
+            println!(
+                "[serve] listening pipe={} config={path} live={} (NDJSON per line; Ctrl-C to stop)",
+                pipe_full_name(unix_path),
+                opts.live
+            );
+            if opts.live {
+                let mut g = GuardedActuator::new(WinSendInput::new(), guard, Ctx::default());
+                return serve_loop_pipe(unix_path, &mut g, &ctx);
+            }
+            let mut g = GuardedActuator::new(DryRunActuator::default(), guard, Ctx::default());
+            return serve_loop_pipe(unix_path, &mut g, &ctx);
+        }
+        #[cfg(unix)]
+        {
+            if opts.live {
+                eprintln!("[serve] --live unsupported on this platform");
+                return 1;
+            }
+            // AF_UNIX bind fails if a stale socket file exists: remove first.
+            let _ = std::fs::remove_file(unix_path);
+            let listener = match UnixListener::bind(unix_path) {
+                Ok(l) => l,
+                Err(e) => {
+                    eprintln!("[serve] bind unix={unix_path} failed: {e}");
+                    return 1;
+                }
+            };
+            println!(
+                "[serve] listening unix={unix_path} config={path} live={} (NDJSON per line; Ctrl-C to stop)",
+                opts.live
+            );
+            let mut g = GuardedActuator::new(DryRunActuator::default(), guard, Ctx::default());
+            return serve_loop_unix(listener, &mut g, &ctx);
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            let _ = (guard, ctx);
+            eprintln!("[serve] --unix unsupported on this platform");
+            return 1;
+        }
+    }
     let listener = match std::net::TcpListener::bind(&opts.addr) {
         Ok(l) => l,
         Err(e) => {
@@ -1534,6 +1739,42 @@ mod tests {
     }
     fn parse_resp(s: &str) -> ActionResponse {
         serde_json::from_str(s).expect("response json")
+    }
+
+    #[test]
+    fn pipe_full_name_cases() {
+        assert_eq!(pipe_full_name("open-skydive"), r"\\.\pipe\open-skydive");
+        assert_eq!(pipe_full_name(r"\\.\pipe\custom"), r"\\.\pipe\custom");
+        assert_eq!(pipe_full_name(""), r"\\.\pipe\");
+    }
+
+    #[test]
+    fn parse_serve_args_unix_and_conflict() {
+        let d = parse_serve_args(&[]).unwrap();
+        assert_eq!(d.addr, "127.0.0.1:4319");
+        assert!(d.unix.is_none());
+        let u = parse_serve_args(&["--unix".into(), "/tmp/osd.sock".into()]).unwrap();
+        assert_eq!(u.unix.as_deref(), Some("/tmp/osd.sock"));
+        let u2 = parse_serve_args(&["--unix=/tmp/o.sock".into(), "--live".into()]).unwrap();
+        assert_eq!(u2.unix.as_deref(), Some("/tmp/o.sock"));
+        assert!(u2.live);
+        // explicit addr + unix conflict (either order)
+        assert_eq!(
+            parse_serve_args(&[
+                "--addr".into(),
+                "127.0.0.1:1".into(),
+                "--unix".into(),
+                "p".into()
+            ])
+            .unwrap_err(),
+            2
+        );
+        assert_eq!(
+            parse_serve_args(&["--unix".into(), "p".into(), "--addr=127.0.0.1:1".into()])
+                .unwrap_err(),
+            2
+        );
+        assert_eq!(parse_serve_args(&["--unix".into()]).unwrap_err(), 2);
     }
 
     #[test]
