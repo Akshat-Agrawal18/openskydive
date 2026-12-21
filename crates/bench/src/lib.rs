@@ -42,9 +42,9 @@ pub struct PipelineResult {
     pub avg_us: f64,
 }
 
-/// Synthetic full local pipeline per iter: Action::validate + Guardrails::check
-/// + GuardedActuator<DryRunActuator> dispatch (no OS input, no model, no capture).
-/// This is the guard->dispatch segment only; perception/model/transport excluded.
+/// Synthetic full local pipeline per iter: validate, guardrails check, and
+/// guarded dry-run dispatch (no OS input, no model, no capture).
+/// This is the guard-to-dispatch segment only; perception/model/transport excluded.
 ///
 /// `DryRunActuator.log` grows O(iters) small strings during the loop and is
 /// dropped on return; keep `iters` <= 100k for bench sizes.
