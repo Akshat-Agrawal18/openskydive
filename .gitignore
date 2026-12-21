@@ -5,3 +5,4 @@ notes.db
 *.log
 .DS_Store
 local-guardrails.toml
+open-skydive-shot.bmp

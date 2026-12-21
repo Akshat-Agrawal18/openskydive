@@ -13,8 +13,9 @@ use std::sync::Arc;
 use open_skydive_a11y::WinUiaProvider;
 #[cfg(windows)]
 use open_skydive_actuator::WinSendInput;
+use open_skydive_capture::{frame_to_bmp, platform_capture, ScreenCapture};
 #[cfg(windows)]
-use open_skydive_capture::{CpuDiff, ScreenCapture, WinGdiCapture};
+use open_skydive_capture::{CpuDiff, WinGdiCapture};
 
 use open_skydive_brain::BrainBackend;
 
@@ -71,6 +72,7 @@ commands:\n\
 flags:\n\
   --live                   dispatch real input instead of dry-run (windows only)\n\
   --addr ADDR              serve listen address (default: 127.0.0.1:4319)\n\
+  --shot PATH              screenshot BMP output path (default: ./open-skydive-shot.bmp on Screenshot actions)\n\
   --task TEXT              task text for the brain (omit for demo fixture actions)\n\
   --config PATH            guardrails.toml path (default: ./guardrails.toml if present)\n\
   --notes PATH             run-notes.md path (default: $OPEN_SKYDRIVE_NOTES or ./run-notes.md)\n\
@@ -402,6 +404,7 @@ struct RunOpts {
     task: Option<String>,
     config: Option<String>,
     notes: Option<String>,
+    shot: Option<String>,
 }
 
 fn parse_run_args(args: &[String]) -> Result<RunOpts, i32> {
@@ -410,6 +413,7 @@ fn parse_run_args(args: &[String]) -> Result<RunOpts, i32> {
         task: None,
         config: None,
         notes: None,
+        shot: None,
     };
     let usage_err = |msg: &str| -> i32 {
         eprintln!("{msg}\n{}", usage());
@@ -441,6 +445,16 @@ fn parse_run_args(args: &[String]) -> Result<RunOpts, i32> {
                 match args.get(i) {
                     Some(v) => opts.config = Some(v.clone()),
                     None => return Err(usage_err("usage: --config requires PATH")),
+                }
+            }
+        } else if a == "--shot" || inline_val("--shot").is_some() {
+            if let Some(v) = inline_val("--shot") {
+                opts.shot = Some(v);
+            } else {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => opts.shot = Some(v.clone()),
+                    None => return Err(usage_err("usage: --shot requires PATH")),
                 }
             }
         } else if a == "--notes" || inline_val("--notes").is_some() {
@@ -478,6 +492,29 @@ fn snapshot_nodes() -> Vec<A11yNode> {
         use open_skydive_a11y::A11yProvider;
         println!("[a11y] unsupported platform (using mock empty)");
         open_skydive_a11y::MockA11y { nodes: Vec::new() }.snapshot()
+    }
+}
+
+/// Screenshot action side effect: grab the real screen and write a BMP.
+/// Failures are reported but never fail the run (dispatch already happened,
+/// or dry-run simulated it). Default path ./open-skydive-shot.bmp.
+fn save_screenshot(explicit: Option<&str>) {
+    let path = explicit.unwrap_or("open-skydive-shot.bmp");
+    let cap = platform_capture();
+    match cap.grab() {
+        Ok(frame) => {
+            let bmp = frame_to_bmp(&frame);
+            match std::fs::write(path, &bmp) {
+                Ok(()) => println!(
+                    "  [shot] saved {path} {}x{} bytes={}",
+                    frame.w,
+                    frame.h,
+                    bmp.len()
+                ),
+                Err(e) => println!("  [shot] write failed: {e}"),
+            }
+        }
+        Err(e) => println!("  [shot] capture failed: {e}"),
     }
 }
 
@@ -734,6 +771,9 @@ fn run_cmd(args: &[String]) -> i32 {
                     Ok(()) => {
                         allowed += 1;
                         println!("  allow [{tag}] {:?} -> dispatched ({mode})", action.verb);
+                        if action.verb == Verb::Screenshot {
+                            save_screenshot(opts.shot.as_deref());
+                        }
                     }
                     Err(e) if e.starts_with("confirm-required:") => {
                         // Live: HUD confirm window first (Windows), stdin prompt as

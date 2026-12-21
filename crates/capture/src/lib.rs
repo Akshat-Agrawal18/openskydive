@@ -121,6 +121,42 @@ pub trait ScreenCapture {
     fn grab(&self) -> Result<CapturedFrame, String>;
 }
 
+/// Encode a frame as a 32bpp BMP (BITMAPFILEHEADER+BITMAPINFOHEADER,
+/// bottom-up rows, BGRA bytes, alpha forced to 255 for viewer compat).
+/// Pure; used by the CLI Screenshot action. BMP is uncompressed, so the
+/// output size is exactly `54 + w*h*4`.
+pub fn frame_to_bmp(frame: &CapturedFrame) -> Vec<u8> {
+    let (w, h) = (frame.w, frame.h);
+    let pixel_bytes = (w as usize) * (h as usize) * 4;
+    let file_size = 54u32 + pixel_bytes as u32;
+    let mut out = Vec::with_capacity(file_size as usize);
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&file_size.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // reserved
+    out.extend_from_slice(&54u32.to_le_bytes()); // bfOffBits
+    out.extend_from_slice(&40u32.to_le_bytes()); // BITMAPINFOHEADER size
+    out.extend_from_slice(&(w as i32).to_le_bytes());
+    out.extend_from_slice(&(h as i32).to_le_bytes()); // positive = bottom-up
+    out.extend_from_slice(&1u16.to_le_bytes()); // planes
+    out.extend_from_slice(&32u16.to_le_bytes()); // bit count
+    out.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB, no compression
+    out.extend_from_slice(&(pixel_bytes as u32).to_le_bytes());
+    out.extend_from_slice(&2835i32.to_le_bytes()); // ~72 DPI
+    out.extend_from_slice(&2835i32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // colors used
+    out.extend_from_slice(&0u32.to_le_bytes()); // important colors
+    for row in (0..h as usize).rev() {
+        let base = row * w as usize * 4;
+        for px in frame.rgba[base..base + w as usize * 4].as_chunks::<4>().0 {
+            out.push(px[2]); // B
+            out.push(px[1]); // G
+            out.push(px[0]); // R
+            out.push(255); // A (forced; capture alpha unreliable)
+        }
+    }
+    out
+}
+
 /// Always available; on non-Windows it is the backend.
 pub struct UnsupportedCapture;
 impl ScreenCapture for UnsupportedCapture {
@@ -334,6 +370,29 @@ mod t {
     fn captured_frame_bad_len() {
         assert!(CapturedFrame::new(2, 2, vec![0u8; 3]).is_err());
         assert!(CapturedFrame::new(2, 2, vec![0u8; 16]).is_ok());
+    }
+    #[test]
+    fn frame_to_bmp_layout() {
+        // 2x2 RGBA pixels: row0: red, green; row1: blue, white
+        let rgba: Vec<u8> = vec![
+            255, 0, 0, 255, 0, 255, 0, 255, // top row
+            0, 0, 255, 255, 255, 255, 255, 255, // bottom row
+        ];
+        let f = CapturedFrame::new(2, 2, rgba).unwrap();
+        let bmp = frame_to_bmp(&f);
+        assert_eq!(bmp.len(), 54 + 16);
+        assert_eq!(&bmp[0..2], b"BM");
+        assert_eq!(u32::from_le_bytes(bmp[2..6].try_into().unwrap()), 70);
+        assert_eq!(u32::from_le_bytes(bmp[10..14].try_into().unwrap()), 54);
+        assert_eq!(i32::from_le_bytes(bmp[18..22].try_into().unwrap()), 2);
+        assert_eq!(i32::from_le_bytes(bmp[22..26].try_into().unwrap()), 2);
+        assert_eq!(u16::from_le_bytes(bmp[28..30].try_into().unwrap()), 32);
+        // bottom-up: first stored pixel is bottom-left (blue) as BGRA+255
+        assert_eq!(&bmp[54..58], &[255, 0, 0, 255]);
+        // second stored is bottom-right (white)
+        assert_eq!(&bmp[58..62], &[255, 255, 255, 255]);
+        // then top-left (red) as BGRA
+        assert_eq!(&bmp[62..66], &[0, 0, 255, 255]);
     }
     #[test]
     fn grab_smoke_env_gated() {
