@@ -1,5 +1,7 @@
 /target
 run-notes.md
+run-notes.db
+notes.db
 *.log
 .DS_Store
 local-guardrails.toml

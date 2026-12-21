@@ -4,7 +4,7 @@ use open_skydive_ipc::{A11yNode, Action, Verb};
 #[cfg(windows)]
 use open_skydive_overlay::WinOverlay;
 use open_skydive_overlay::{HeadlessOverlay, Overlay, OverlayEvent};
-use open_skydive_store::{Store, Task};
+use open_skydive_store::{RunRecord, Store, Task};
 use serde::Deserialize;
 use std::path::Path;
 use std::sync::Arc;
@@ -601,7 +601,28 @@ fn run_cmd(args: &[String]) -> i32 {
     let task_label = task.clone().unwrap_or_else(|| "demo".to_string());
     store.push(Task::new(5, task_label));
     let popped_title = store.pop().map(|t| t.title).unwrap_or_default();
-    println!("[store] notes={notes_path} popped={popped_title:?}");
+    let rec = RunRecord {
+        ts_unix: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0),
+        task: popped_title.clone(),
+        allowed: allowed as u32,
+        confirmed: confirmed as u32,
+        blocked: blocked as u32,
+        errors: errors as u32,
+        live,
+    };
+    if let Err(e) = store.record_run(&rec) {
+        eprintln!("[store] record_run failed (history not persisted): {e}");
+    }
+    println!(
+        "[store] notes={notes_path} popped={popped_title:?} db={}",
+        store
+            .db_path()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "<memory-only>".to_string())
+    );
 
     println!(
         "done: allowed={allowed} confirm={confirmed} blocked={blocked} errors={errors} live={live}"
