@@ -19,8 +19,8 @@ open-skydive-ipc = { path = "../ipc" }
 open-skydive-overlay = { path = "../overlay" }
 open-skydive-store = { path = "../store" }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Pipes"] }
-serde_json = "1"
-toml = "0.8"
