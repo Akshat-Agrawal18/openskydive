@@ -246,6 +246,12 @@ not `Option<>`, `CoCreateInstance(&CUIAutomation,…)` not `::new()`,
 | `fix(cli):` | v3 bool-assert lint |
 | `chore(release):` | v3 0.3.0 bump |
 | `docs:` (v3 entry) | v3 docs |
+| `perf(capture):` | v4 diff/grab perf |
+| `fix(capture):` | v4 capture lints |
+| `feat(bench):` | v4 full-res metric |
+| `feat(shot):` | v4 screenshot BMP |
+| `chore(release):` | v4 0.4.0 bump |
+| `docs:` (v4 entry) | v4 docs |
 
 Exact hashes: `git log --oneline`.
 
@@ -378,6 +384,33 @@ guardrails 15, brain 33, store 9, bench 3, actuator 5, capture 4, a11y 3,
 overlay 3); clippy `-D warnings` clean Windows + Linux-target pure crates;
 fmt clean. Tag + GitHub Release after this docs commit, once CI on the new
 HEAD is green. `--live` still never executed.
+
+## v4 (0.4.0) — capture perf, full-res bench, real Screenshot (2026-12-21)
+
+Latency/capability pass toward frontier-class agents; every commit pushed
+immediately. Chunks: `3856884` capture perf · `70521cc` capture lint fix ·
+`b0bc644` full-res bench · `aab2f05` Screenshot BMP · `37bc524` 0.4.0 bump ·
+docs commit after this entry.
+
+- **Capture perf** (`3856884`, fix `70521cc`): `dirty_rects{,_rgba}` compare
+  whole rows first (memcmp skip) and scan only dirty rows — same single
+  bounding rect, cross-row bbox tests added. WinGDI grab swaps BGRA→RGBA
+  in place (was: second full-frame alloc+copy). Host probe note: numbers
+  are load-noisy (grab 50–166ms cold across runs, screen-dependent diff);
+  deterministic synthetic full-res number is in bench instead.
+- **Full-res bench** (`b0bc644`): `perception_fullres_us(50,1920,1080)`
+  printed by `bench`; host ~16.1ms/frame synthetic moving-block (8.3MB
+  buffers; segment only, not e2e). Guardrail ~6µs, pipeline ~8µs same run.
+- **Screenshot tool** (`aab2f05`): pure `frame_to_bmp` (32bpp bottom-up,
+  alpha forced 255, header/layout tests); `run` saves a real capture on
+  Screenshot dispatch (`--shot PATH`, default `./open-skydive-shot.bmp`,
+  gitignored; failures non-fatal). Host-verified: 1418×798,
+  4,526,310 bytes, BMP header parsed by python.
+
+Evidence: `cargo test --workspace` → **107 passed** (capture 4→6, bench
+3→4; cli 15, ipc 14, guardrails 15, brain 33, store 9, actuator 5, a11y 3,
+overlay 3); clippy `-D warnings` clean Windows; fmt clean. Tag + Release
+after CI on this HEAD is green. `--live` still never executed.
 
 ---
 

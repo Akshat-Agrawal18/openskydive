@@ -23,7 +23,7 @@ real input is sent only with explicit `--live` on Windows.
 
 | Area | Status |
 |---|---|
-| Windows capture (GDI) | Implemented (`WinGdiCapture`, `CpuDiff::dirty_rects_rgba`) |
+| Windows capture (GDI) | Implemented (`WinGdiCapture`, row-skip `CpuDiff::dirty_rects_rgba`, in-place BGRA→RGBA); Screenshot action writes a real BMP (`--shot PATH`) |
 | Windows a11y (UIA) | Implemented (`WinUiaProvider::snapshot_result`) |
 | Windows actuator (SendInput) | Implemented (`WinSendInput`), behind guardrails + `--live` |
 | Windows overlay + HUD confirm | Implemented paint (`WinOverlay`); CLI creates it in `run` (headless fallback) and `--live` confirms via Y/N/Esc window (30 s, fail-closed) with stdin fallback |
@@ -137,9 +137,10 @@ allow_apps = []
 ## Latency budgets (targets)
 
 Targets from `ARCHITECTURE.md` §4. Bench measures the guardrail-check,
-perception (CPU diff), and synthetic pipeline (validate + guard + dry-run
-dispatch) paths only — these numbers are **not** claimed
-end-to-end latency.
+perception (CPU diff, 320×200 synthetic + 1920×1080 full-res), and synthetic
+pipeline (validate + guard + dry-run dispatch) paths only — these numbers
+are **not** claimed end-to-end latency. `doctor --live-probe` complements
+them with timed on-screen grab/diff/snapshot measurements.
 
 | Stage | Target |
 |---|---|
