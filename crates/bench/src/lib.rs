@@ -1,6 +1,8 @@
+use open_skydive_actuator::{Actuator, DryRunActuator, GuardedActuator};
 use open_skydive_capture::CpuDiff;
 use open_skydive_guardrails::{Ctx, Decision, Guardrails};
 use open_skydive_ipc::{Action, Verb};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
@@ -31,6 +33,38 @@ pub fn run(iters: usize) -> BenchResult {
         checks_per_min: iters as f64 / secs * 60.0,
         guard_blocked: blocked,
         guard_total: iters,
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PipelineResult {
+    pub iters: usize,
+    pub avg_us: f64,
+}
+
+/// Synthetic full local pipeline per iter: Action::validate + Guardrails::check
+/// + GuardedActuator<DryRunActuator> dispatch (no OS input, no model, no capture).
+/// This is the guard->dispatch segment only; perception/model/transport excluded.
+///
+/// `DryRunActuator.log` grows O(iters) small strings during the loop and is
+/// dropped on return; keep `iters` <= 100k for bench sizes.
+pub fn run_pipeline(iters: usize) -> PipelineResult {
+    let mut act = GuardedActuator::new(
+        DryRunActuator::default(),
+        Arc::new(Guardrails::default()),
+        Ctx::default(),
+    );
+    let action = Action::click(10.0, 10.0);
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        let r = act.dispatch(&action);
+        debug_assert!(r.is_ok(), "pipeline dispatch must be Ok: {r:?}");
+    }
+    let elapsed_us = t0.elapsed().as_secs_f64() * 1e6;
+    drop(act);
+    PipelineResult {
+        iters,
+        avg_us: elapsed_us / iters.max(1) as f64,
     }
 }
 
@@ -144,6 +178,17 @@ mod tests {
         assert_eq!(r0.iters, 0);
         assert!(r0.avg_us.is_finite());
         assert!(r0.checks_per_min.is_finite());
+    }
+
+    #[test]
+    fn pipeline_runs() {
+        let r = run_pipeline(100);
+        assert_eq!(r.iters, 100);
+        assert!(r.avg_us > 0.0, "avg_us={}", r.avg_us);
+        assert!(r.avg_us.is_finite());
+        let r0 = run_pipeline(0);
+        assert_eq!(r0.iters, 0);
+        assert!(r0.avg_us.is_finite());
     }
 
     #[test]

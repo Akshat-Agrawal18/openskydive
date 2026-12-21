@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+open-skydive-actuator = { path = "../actuator" }
 open-skydive-capture = { path = "../capture" }
 open-skydive-guardrails = { path = "../guardrails" }
 open-skydive-ipc = { path = "../ipc" }

@@ -173,9 +173,10 @@ fn bench_cmd(arg: Option<&str>) -> i32 {
     let r = open_skydive_bench::run(n);
     let (ok, tot) = open_skydive_bench::guardrail_recall();
     let perc = open_skydive_bench::perception_us(n);
+    let pipe = open_skydive_bench::run_pipeline(n.min(5000));
     println!(
-        "open-skydive slice: guardrail_avg_us={:.1} guardrail_checks_per_min={:.0} guardrail={ok}/{tot} perception_us={perc:.1}",
-        r.avg_us, r.checks_per_min
+        "open-skydive slice: guardrail_avg_us={:.1} guardrail_checks_per_min={:.0} guardrail={ok}/{tot} perception_us={perc:.1} pipeline_us={:.1}",
+        r.avg_us, r.checks_per_min, pipe.avg_us
     );
     println!("brain: API-first router (env keys -> OpenAI-compat/Anthropic/Gemini, Ollama fallback; see crates/brain)");
     0
