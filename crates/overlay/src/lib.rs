@@ -88,7 +88,7 @@ mod win {
     use std::sync::Mutex;
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{
-        GetLastError, BOOL, COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM,
+        GetLastError, BOOL, COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM,
     };
     use windows::Win32::Graphics::Gdi::*;
     use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
@@ -282,7 +282,7 @@ mod win {
         let hollow = GetStockObject(HOLLOW_BRUSH);
         for ev in &snapshot {
             match ev {
-                OverlayEvent::Highlight { x, y, w, h, .. } => {
+                OverlayEvent::Highlight { x, y, w, h, label } => {
                     let pen = CreatePen(PS_SOLID, 2, COLORREF(0x0000FF));
                     if pen.is_invalid() {
                         continue;
@@ -307,6 +307,38 @@ mod win {
                         let _ = SelectObject(hdc, old_pen);
                     }
                     let _ = DeleteObject(HGDIOBJ(pen.0));
+                    // Label above the rect when there is room, else below it.
+                    if !label.is_empty() {
+                        let wide: Vec<u16> = label.encode_utf16().collect();
+                        let ty = if *y >= 18.0 {
+                            (*y - 18.0) as i32
+                        } else {
+                            (*y + *h + 2.0) as i32
+                        };
+                        let _ = TextOutW(hdc, *x as i32, ty, &wide);
+                    }
+                }
+                OverlayEvent::Canvas(points) => {
+                    // Polyline through the points (needs >= 2); single/no
+                    // points draw nothing.
+                    if points.len() >= 2 {
+                        let pen = CreatePen(PS_SOLID, 2, COLORREF(0x0000FF00));
+                        if !pen.is_invalid() {
+                            let pts: Vec<POINT> = points
+                                .iter()
+                                .map(|(px, py)| POINT {
+                                    x: *px as i32,
+                                    y: *py as i32,
+                                })
+                                .collect();
+                            let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
+                            let _ = Polyline(hdc, &pts);
+                            if !old_pen.is_invalid() {
+                                let _ = SelectObject(hdc, old_pen);
+                            }
+                            let _ = DeleteObject(HGDIOBJ(pen.0));
+                        }
+                    }
                 }
                 OverlayEvent::Caption(s) => {
                     let wide: Vec<u16> = s.encode_utf16().collect();
@@ -442,8 +474,14 @@ mod t {
             h: 4.0,
             label: "l".into(),
         });
+        o.push(OverlayEvent::Canvas(vec![
+            (1.0, 1.0),
+            (5.0, 5.0),
+            (9.0, 1.0),
+        ]));
         o.push(OverlayEvent::Stop);
-        assert_eq!(o.events.len(), 3);
+        assert_eq!(o.events.len(), 4);
+        assert!(matches!(o.events[2], OverlayEvent::Canvas(ref p) if p.len() == 3));
     }
     #[test]
     fn win_overlay_env_gated() {
@@ -458,8 +496,9 @@ mod t {
                 h: 20.0,
                 label: "l".into(),
             });
+            o.push(OverlayEvent::Canvas(vec![(10.0, 40.0), (60.0, 40.0)]));
             o.push(OverlayEvent::Stop);
-            assert_eq!(o.events.len(), 3);
+            assert_eq!(o.events.len(), 4);
         }
         #[cfg(not(windows))]
         if std::env::var_os("OPEN_SKYDRIVE_TEST_OVERLAY").is_some() {
