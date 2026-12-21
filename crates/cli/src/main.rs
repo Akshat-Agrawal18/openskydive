@@ -59,7 +59,7 @@ fn usage() -> &'static str {
     "usage: open-skydive <command> [options]\n\
 commands:\n\
   bench [n]                run guardrail bench (default n=1000)\n\
-  doctor                   print OS/config/provider/brain/capture/a11y probe (no secrets)\n\
+  doctor [--live-probe]    print OS/config/provider/brain/capture/a11y probe (no secrets); --live-probe adds timed grab/a11y/guardrail vs ARCH s4 budgets\n\
   config [--config PATH]   print guardrails policy summary + provider summary (names only)\n\
   run [--live] [--task TEXT] [--config PATH] [--notes PATH]\n\
                            pipeline: config -> a11y -> brain -> overlay -> guard -> store\n\
@@ -182,7 +182,34 @@ fn bench_cmd(arg: Option<&str>) -> i32 {
     0
 }
 
-fn doctor_cmd() -> i32 {
+/// "within" when v <= budget, else "over". Pure; unit-tested.
+fn budget_verdict(v: f64, budget: f64) -> &'static str {
+    if v <= budget {
+        "within"
+    } else {
+        "over"
+    }
+}
+
+fn parse_doctor_args(args: &[String]) -> Result<bool, i32> {
+    let mut live_probe = false;
+    for a in args {
+        match a.as_str() {
+            "--live-probe" => live_probe = true,
+            other => {
+                eprintln!("usage: open-skydive doctor [--live-probe] (unknown: {other})");
+                return Err(2);
+            }
+        }
+    }
+    Ok(live_probe)
+}
+
+fn doctor_cmd(args: &[String]) -> i32 {
+    let live_probe = match parse_doctor_args(args) {
+        Ok(v) => v,
+        Err(code) => return code,
+    };
     println!(
         "os={} arch={}",
         std::env::consts::OS,
@@ -259,6 +286,71 @@ fn doctor_cmd() -> i32 {
     #[cfg(not(windows))]
     {
         println!("[a11y] unsupported platform");
+    }
+    if live_probe {
+        // Opt-in timed probe vs ARCHITECTURE.md s4 budgets. Re-grabs on
+        // purpose (default doctor path above is unchanged/untimed).
+        // Honesty: a11y line times a FULL snapshot, s4 budget is for delta
+        // extract; e2e perception->click is printed as budget-only, model
+        // and real input are never exercised here.
+        #[cfg(windows)]
+        {
+            let cap = WinGdiCapture;
+            let t0 = std::time::Instant::now();
+            match cap.grab() {
+                Ok(frame) => {
+                    let grab_ms = t0.elapsed().as_secs_f64() * 1e3;
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    let t1 = std::time::Instant::now();
+                    match cap.grab() {
+                        Ok(frame2) => {
+                            let rects = CpuDiff.dirty_rects_rgba(
+                                &frame.rgba,
+                                &frame2.rgba,
+                                frame.w as usize,
+                                frame.h as usize,
+                            );
+                            let diff_ms = t1.elapsed().as_secs_f64() * 1e3;
+                            println!(
+                                "[probe] capture_grab_ms={grab_ms:.3} capture_grab2_diff_ms={diff_ms:.3} rects={} {}x{} (no s4 grab budget; ref only)",
+                                rects.len(),
+                                frame.w,
+                                frame.h
+                            );
+                        }
+                        Err(e) => println!("[probe] capture second grab error: {e}"),
+                    }
+                }
+                Err(e) => println!("[probe] capture error: {e}"),
+            }
+            let provider = WinUiaProvider::new();
+            let t0 = std::time::Instant::now();
+            match provider.snapshot_result() {
+                Ok(nodes) => {
+                    let ms = t0.elapsed().as_secs_f64() * 1e3;
+                    let mut flat: Vec<&A11yNode> = Vec::new();
+                    open_skydive_a11y::flatten(&nodes, &mut flat);
+                    println!(
+                        "[probe] a11y_full_snapshot_ms={ms:.3} budget_delta_ms=5 verdict={} nodes={} (full snapshot != delta extract; indicative only)",
+                        budget_verdict(ms, 5.0),
+                        flat.len()
+                    );
+                }
+                Err(e) => println!("[probe] a11y error: {e}"),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            println!("[probe] capture/a11y unsupported platform (guardrail timing still runs)");
+        }
+        let g = open_skydive_bench::run(1000);
+        println!(
+            "[probe] guardrail_avg_us={:.1} budget_us=2000 verdict={} checks_per_min={:.0}",
+            g.avg_us,
+            budget_verdict(g.avg_us, 2000.0),
+            g.checks_per_min
+        );
+        println!("[probe] perception_to_click_e2e_ms budget=40 note=not measured (excludes model + real input; see ARCH s4)");
     }
     0
 }
@@ -879,7 +971,7 @@ fn main() {
     let code = match args.get(1).map(|s| s.as_str()) {
         None => bench_cmd(args.get(2).map(|s| s.as_str())),
         Some("bench") => bench_cmd(args.get(2).map(|s| s.as_str())),
-        Some("doctor") => doctor_cmd(),
+        Some("doctor") => doctor_cmd(&args[2..]),
         Some("config") => config_cmd(&args[2..]),
         Some("run") => run_cmd(&args[2..]),
         Some("serve") => serve_cmd(&args[2..]),
@@ -1040,6 +1132,24 @@ mod tests {
         }
         assert!(lines.contains(&"OPENAI_API_KEY=set".to_string()));
         assert!(lines.contains(&"ANTHROPIC_API_KEY=unset".to_string()));
+    }
+
+    #[test]
+    fn budget_verdict_boundaries() {
+        assert_eq!(budget_verdict(5.0, 5.0), "within");
+        assert_eq!(budget_verdict(4.9, 5.0), "within");
+        assert_eq!(budget_verdict(5.1, 5.0), "over");
+        assert_eq!(budget_verdict(0.0, 2000.0), "within");
+    }
+
+    #[test]
+    fn parse_doctor_args_probe_flag() {
+        assert_eq!(parse_doctor_args(&[]).unwrap(), false);
+        assert_eq!(
+            parse_doctor_args(&["--live-probe".to_string()]).unwrap(),
+            true
+        );
+        assert_eq!(parse_doctor_args(&["--bogus".to_string()]).unwrap_err(), 2);
     }
 
     #[test]
