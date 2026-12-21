@@ -62,9 +62,10 @@ commands:\n\
   bench [n]                run guardrail bench (default n=1000)\n\
   doctor [--live-probe]    print OS/config/provider/brain/capture/a11y probe (no secrets); --live-probe adds timed grab/a11y/guardrail vs ARCH s4 budgets\n\
   config [--config PATH]   print guardrails policy summary + provider summary (names only)\n\
-  run [--live] [--task TEXT] [--config PATH] [--notes PATH]\n\
+  run [--live] [--task TEXT] [--config PATH] [--notes PATH] [--steps N] [--shot PATH]\n\
                            pipeline: config -> a11y -> brain -> overlay -> guard -> store\n\
                            dry-run by default; --live sends real input (windows only)\n\
+                           --steps N: perceive-act loop iterations (1..=20, default 1); steps>0 send a11y delta to the brain\n\
   serve [--addr ADDR] [--live] [--config PATH]\n\
                            NDJSON server: one Action or {\"action\":...,\"confirmed\":bool} per line -> verdict JSON\n\
                            dry-run by default; --live sends real input (windows only)\n\
@@ -399,13 +400,18 @@ fn config_cmd(args: &[String]) -> i32 {
     }
 }
 
+#[derive(Debug)]
 struct RunOpts {
     live: bool,
     task: Option<String>,
     config: Option<String>,
     notes: Option<String>,
     shot: Option<String>,
+    steps: usize,
 }
+
+/// Loop bound: a runaway agent loop must be impossible by construction.
+const MAX_STEPS: usize = 20;
 
 fn parse_run_args(args: &[String]) -> Result<RunOpts, i32> {
     let mut opts = RunOpts {
@@ -414,6 +420,7 @@ fn parse_run_args(args: &[String]) -> Result<RunOpts, i32> {
         config: None,
         notes: None,
         shot: None,
+        steps: 1,
     };
     let usage_err = |msg: &str| -> i32 {
         eprintln!("{msg}\n{}", usage());
@@ -445,6 +452,24 @@ fn parse_run_args(args: &[String]) -> Result<RunOpts, i32> {
                 match args.get(i) {
                     Some(v) => opts.config = Some(v.clone()),
                     None => return Err(usage_err("usage: --config requires PATH")),
+                }
+            }
+        } else if a == "--steps" || inline_val("--steps").is_some() {
+            let v = if let Some(v) = inline_val("--steps") {
+                v
+            } else {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => v.clone(),
+                    None => return Err(usage_err("usage: --steps requires N")),
+                }
+            };
+            match v.parse::<usize>() {
+                Ok(n) if (1..=MAX_STEPS).contains(&n) => opts.steps = n,
+                _ => {
+                    return Err(usage_err(&format!(
+                        "usage: --steps must be 1..={MAX_STEPS} (got {v})"
+                    )))
                 }
             }
         } else if a == "--shot" || inline_val("--shot").is_some() {
@@ -757,18 +782,17 @@ fn run_cmd(args: &[String]) -> i32 {
     let guard = Arc::new(Guardrails::new(policy));
     let mode = if live { "live" } else { "dry-run" };
     macro_rules! dispatch_all {
-        ($inner:expr) => {{
+        ($inner:expr, $acts:expr, $nodes:expr, $tag:expr, $prefetch:expr) => {{
             let mut guarded = GuardedActuator::new($inner, guard.clone(), Ctx::default());
             let (mut allowed, mut confirmed, mut blocked, mut errors) =
                 (0usize, 0usize, 0usize, 0usize);
-            let plan_tag = if task.is_some() { "plan" } else { "demo" };
-            let tagged: Vec<(&str, &Action)> = prefetch_actions
+            let tagged: Vec<(&str, &Action)> = $prefetch
                 .iter()
                 .map(|a| ("prefetch", a))
-                .chain(actions.iter().map(|a| (plan_tag, a)))
+                .chain($acts.iter().map(|a| ($tag, a)))
                 .collect();
             for (tag, action) in tagged {
-                guarded.ctx = ctx_for(action, &nodes);
+                guarded.ctx = ctx_for(action, $nodes);
                 match guarded.dispatch(action) {
                     Ok(()) => {
                         allowed += 1;
@@ -835,19 +859,86 @@ fn run_cmd(args: &[String]) -> i32 {
             (allowed, confirmed, blocked, errors)
         }};
     }
-    let (allowed, confirmed, blocked, errors) = if live {
-        #[cfg(windows)]
-        {
-            dispatch_all!(WinSendInput::new())
+    // Perceive-act loop: step 0 uses the snapshot/plan above; later steps
+    // re-snapshot and send only the a11y delta to the brain. Demo mode
+    // later steps are observe-only (Screenshot). Counts accumulate.
+    let no_prefetch: Vec<Action> = Vec::new();
+    let mut cur_nodes = nodes;
+    let mut cur_actions = actions;
+    let (mut allowed, mut confirmed, mut blocked, mut errors) = (0usize, 0usize, 0usize, 0usize);
+    for step in 0..opts.steps {
+        if step > 0 {
+            let new_nodes = snapshot_nodes();
+            let delta = open_skydive_a11y::delta_nodes(&new_nodes, &cur_nodes);
+            println!("[a11y] step={step} delta_nodes={}", delta.len());
+            let new_actions: Vec<Action> = if let Some(task_text) = &task {
+                match open_skydive_brain::from_env() {
+                    Ok(backend) => {
+                        let delta_json = serde_json::to_string(&delta).unwrap_or_default();
+                        match backend.plan(task_text, &delta_json) {
+                            Ok(a) => a,
+                            Err(e) => {
+                                eprintln!("[brain] error: {e}");
+                                return 1;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("[brain] error: {e}");
+                        return 1;
+                    }
+                }
+            } else {
+                vec![Action::new(Verb::Screenshot)]
+            };
+            cur_nodes = new_nodes;
+            cur_actions = new_actions;
         }
-        #[cfg(not(windows))]
-        {
-            eprintln!("[guard] --live unsupported on this platform");
-            return 1;
-        }
-    } else {
-        dispatch_all!(DryRunActuator::default())
-    };
+        let plan_tag_owned: String = if step == 0 {
+            if task.is_some() {
+                "plan".to_string()
+            } else {
+                "demo".to_string()
+            }
+        } else {
+            format!("step{step}")
+        };
+        let prefetch_ref = if step == 0 {
+            &prefetch_actions
+        } else {
+            &no_prefetch
+        };
+        println!("[loop] step={step} actions={}", cur_actions.len());
+        let (a, c, b, e) = if live {
+            #[cfg(windows)]
+            {
+                dispatch_all!(
+                    WinSendInput::new(),
+                    &cur_actions,
+                    &cur_nodes,
+                    plan_tag_owned.as_str(),
+                    prefetch_ref
+                )
+            }
+            #[cfg(not(windows))]
+            {
+                eprintln!("[guard] --live unsupported on this platform");
+                return 1;
+            }
+        } else {
+            dispatch_all!(
+                DryRunActuator::default(),
+                &cur_actions,
+                &cur_nodes,
+                plan_tag_owned.as_str(),
+                prefetch_ref
+            )
+        };
+        allowed += a;
+        confirmed += c;
+        blocked += b;
+        errors += e;
+    }
 
     #[cfg(windows)]
     if let Some(o) = &mut win_overlay {
@@ -858,8 +949,8 @@ fn run_cmd(args: &[String]) -> i32 {
     let notes_path = resolve_notes_path(opts.notes.as_deref());
     let mut store = Store::new(notes_path.clone());
     let note = format!(
-        "run task={:?} allowed={allowed} confirm={confirmed} blocked={blocked} live={live}",
-        task
+        "run task={:?} steps={} allowed={allowed} confirm={confirmed} blocked={blocked} live={live}",
+        task, opts.steps
     );
     if let Err(e) = store.append_note(&note) {
         eprintln!("[store] append_note failed: {e}");
@@ -1341,6 +1432,25 @@ mod tests {
         }
         assert!(lines.contains(&"OPENAI_API_KEY=set".to_string()));
         assert!(lines.contains(&"ANTHROPIC_API_KEY=unset".to_string()));
+    }
+
+    #[test]
+    fn parse_run_args_steps_bounds() {
+        assert_eq!(parse_run_args(&[]).unwrap().steps, 1);
+        assert_eq!(
+            parse_run_args(&["--steps".into(), "3".into()])
+                .unwrap()
+                .steps,
+            3
+        );
+        assert_eq!(parse_run_args(&["--steps=20".into()]).unwrap().steps, 20);
+        assert_eq!(parse_run_args(&["--steps=0".into()]).unwrap_err(), 2);
+        assert_eq!(parse_run_args(&["--steps=21".into()]).unwrap_err(), 2);
+        assert_eq!(
+            parse_run_args(&["--steps".into(), "x".into()]).unwrap_err(),
+            2
+        );
+        assert_eq!(parse_run_args(&["--steps".into()]).unwrap_err(), 2);
     }
 
     #[test]
