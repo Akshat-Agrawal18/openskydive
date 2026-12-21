@@ -31,7 +31,7 @@ real input is sent only with explicit `--live` on Windows.
 | Brain providers | OpenAI-compatible / Anthropic / Gemini / Ollama-fallback router via env (`brain::from_env`, `RouterBackend`); `LocalBackend` kept |
 | IPC wire | Serde JSON (`Action`, `A11yNode`, `FrameMeta`, `GuardVerdict`); shared-memory/WebRTC transport not implemented |
 | Store | SQLite-persistent priority queue + run history (rusqlite bundled, sibling `.db` next to notes) + `run-notes.md` scratchpad; memory-only fallback if DB cannot open (tracked `notes.md` at repo root is the dev log, not runtime output) |
-| CLI | `bench` / `doctor` / `config` / `run` / `help`; dry-run default |
+| CLI | `bench` / `doctor [--live-probe]` / `config` / `run` / `serve` / `history` / `help`; dry-run default |
 
 ## Build prerequisites
 
@@ -53,6 +53,8 @@ cargo run -p open-skydive-cli -- run            # demo fixture actions, dry-run
 cargo run -p open-skydive-cli -- run --task "open settings"   # dry-run, needs a brain provider
 cargo run -p open-skydive-cli -- run --live     # windows only; never run blind
 cargo run -p open-skydive-cli -- serve --addr 127.0.0.1:4319   # NDJSON server, dry-run
+cargo run -p open-skydive-cli -- history                       # recorded runs, newest first
+cargo run -p open-skydive-cli -- doctor --live-probe           # timed grab/a11y/guardrail vs budgets
 cargo run -p open-skydive-cli -- config
 cargo run -p open-skydive-cli -- help
 ```
@@ -119,7 +121,15 @@ allow_apps = []
 - **Serve mode:** `serve` speaks NDJSON over TCP — one `Action` or
   `{"action":…,"confirmed":bool}` per line, verdict JSON back. Same
   validation + guardrails gate; confirm-gated actions dispatch only with
-  `"confirmed":true`. Dry-run unless `--live`.
+  `"confirmed":true`. Dry-run unless `--live`. Lines are capped at 1 MiB
+  (over-cap → `line-too-large` block + close) and idle connections time out
+  after 60 s.
+- **History:** `history [--notes PATH] [--limit N]` prints recorded runs
+  newest-first from the store DB.
+- **Live probe:** `doctor --live-probe` times capture grab/diff, the full
+  UIA snapshot, and the guardrail check against the §4 budgets below
+  (full snapshot ≠ delta extract; e2e stays unmeasured — model and real
+  input are excluded).
 - **Privacy:** zero raw AV retained on disk; secure-field values scrubbed
   (UIA provider drops password values); dry-run log records shape/length only,
   never text content. Provider/secret values are never printed by the CLI.
@@ -153,7 +163,7 @@ end-to-end latency.
 | `crates/guardrails` | Tier-1 policy / Tier-2 confirm / physical override |
 | `crates/store` | `run-notes.md` scratchpad + SQLite-persistent priority queue (smaller = more urgent, FIFO tie-break) and run history; tracked root `notes.md` is the human dev log |
 | `crates/bench` | Synthetic guardrail-recall + perception benchmarks |
-| `crates/cli` | `open-skydive` binary (`bench`/`doctor`/`config`/`run`/`serve`/`help`) |
+| `crates/cli` | `open-skydive` binary (`bench`/`doctor`/`config`/`run`/`serve`/`history`/`help`) |
 
 ## CI
 

@@ -239,6 +239,13 @@ not `Option<>`, `CoCreateInstance(&CUIAutomation,…)` not `::new()`,
 | `fix(bench):` | v2 doc lint |
 | `chore(release):` | v2 0.2.0 bump |
 | `docs:` (v2 entry) | v2 docs |
+| `feat(doctor):` | v3 live-probe |
+| `feat(history):` | v3 history |
+| `feat(overlay):` | v3 canvas/label paint |
+| `fix(serve):` | v3 serve hardening |
+| `fix(cli):` | v3 bool-assert lint |
+| `chore(release):` | v3 0.3.0 bump |
+| `docs:` (v3 entry) | v3 docs |
 
 Exact hashes: `git log --oneline`.
 
@@ -340,6 +347,38 @@ bench prints `pipeline_us`; doctor chain+diff; demo `run` creates the
 Windows overlay, records history (`db=run-notes.db`); serve socket
 round-trip above; `run --task` with no provider still typed-fails exit 1.
 
+## v3 (0.3.0) — live probe, history, overlay paint, serve hardening (2026-12-21)
+
+Host-verifiable improvements only; macOS/Linux runtime still unverifiable
+here. One commit per chunk: `c6a22b3` doctor probe · `8182782` history ·
+`ce539dc` overlay paint · `262ceb7` serve hardening · `f8ab39f` cli lint fix ·
+`c5719b1` 0.3.0 bump · docs commit after this entry.
+
+- **Doctor `--live-probe`** (`c6a22b3`): opt-in timed capture grab/grab+diff,
+  full UIA snapshot, guardrail avg vs §4 budgets; default doctor unchanged.
+  Host numbers: grab 50.064ms cold, grab2+diff 103.863ms (1418x798, 0 rects),
+  full snapshot 2034.026ms/899 nodes (budget is for *delta* extract <5ms —
+  printed as indicative, verdict=over), guardrail 0.8us (budget 2000us,
+  within). E2E perception->click stays budget-only (40ms), not measured.
+  Lint fix `f8ab39f`: bool-assert-comparison in the new parse test.
+- **History command** (`8182782`): `history [--notes] [--limit N]` prints
+  `Store.history` newest-first; empty/no-db prints a line, exit 0. Notes
+  resolution factored into `resolve_notes_path` shared with `run`.
+- **Overlay paint** (`ce539dc`): `Canvas` points now draw as a green
+  Polyline (≥2 points) and `Highlight` labels render above/below the rect —
+  both were silently ignored in `paint` before. Env-gated smoke pushes Canvas.
+- **Serve hardening** (`262ceb7`): `read_capped_line` replaces unbounded
+  `read_line` — 1 MiB cap, over-cap (incl. newline-less) → block
+  `line-too-large` + close; 60s read/write timeouts so an idle client cannot
+  pin the sequential accept loop. Socket smoke: allow → oversize block →
+  connection closed.
+
+Evidence: `cargo test --workspace` → **104 passed** (cli 10→15; ipc 14,
+guardrails 15, brain 33, store 9, bench 3, actuator 5, capture 4, a11y 3,
+overlay 3); clippy `-D warnings` clean Windows + Linux-target pure crates;
+fmt clean. Tag + GitHub Release after this docs commit, once CI on the new
+HEAD is green. `--live` still never executed.
+
 ---
 
 ## Remaining / not done (honest list)
@@ -351,7 +390,7 @@ round-trip above; `run --task` with no provider still typed-fails exit 1.
   (Windows, Y/N/Esc), then stdin (fail-closed). Biometric confirm not wired.
 - Transport: NDJSON TCP serve landed (v2). Shared-memory ring + WebRTC (§3)
   still not implemented.
-- Overlay paint is minimal (rects + caption); canvas drawing unimplemented.
+- Overlay paint draws rects+labels+canvas polylines now (v3); no demo GIF yet.
 - `--live` path compiled + unit-tested (Wait-0/pre-send errors) but never
   benchmarked end-to-end by design; perception→click latency/CPM targets
   (§4) remain goals, not measurements. Skydive dirty-rect/keyframe probes
@@ -362,6 +401,6 @@ round-trip above; `run --task` with no provider still typed-fails exit 1.
 
 1. macOS/Linux backend spikes behind the existing traits (needs a host or
    CI-only unverified work — label claims accordingly).
-2. `doctor --live-probe` opt-in grab+snapshot latency print vs §4 budgets.
-3. Shared-memory frame ring / WebRTC transport (§3) on top of NDJSON serve.
-4. Overlay canvas drawing; demo GIF for the README.
+2. Shared-memory frame ring / WebRTC transport (§3) on top of NDJSON serve.
+3. Demo GIF for the README (overlay + doctor probe output).
+4. A11y delta extraction (snapshot is full-tree today; ~2s at ~900 nodes).
