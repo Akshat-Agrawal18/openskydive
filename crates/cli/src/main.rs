@@ -1355,11 +1355,8 @@ mod tests {
 
     #[test]
     fn parse_doctor_args_probe_flag() {
-        assert_eq!(parse_doctor_args(&[]).unwrap(), false);
-        assert_eq!(
-            parse_doctor_args(&["--live-probe".to_string()]).unwrap(),
-            true
-        );
+        assert!(!parse_doctor_args(&[]).unwrap());
+        assert!(parse_doctor_args(&["--live-probe".to_string()]).unwrap());
         assert_eq!(parse_doctor_args(&["--bogus".to_string()]).unwrap_err(), 2);
     }
 
