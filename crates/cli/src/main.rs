@@ -1,6 +1,6 @@
 use open_skydive_actuator::{Actuator, DryRunActuator, GuardedActuator};
 use open_skydive_guardrails::{Ctx, Guardrails, Policy};
-use open_skydive_ipc::{A11yNode, Action, Verb};
+use open_skydive_ipc::{A11yNode, Action, ActionEnvelope, ActionResponse, GuardVerdict, Verb};
 #[cfg(windows)]
 use open_skydive_overlay::WinOverlay;
 use open_skydive_overlay::{HeadlessOverlay, Overlay, OverlayEvent};
@@ -64,9 +64,13 @@ commands:\n\
   run [--live] [--task TEXT] [--config PATH] [--notes PATH]\n\
                            pipeline: config -> a11y -> brain -> overlay -> guard -> store\n\
                            dry-run by default; --live sends real input (windows only)\n\
+  serve [--addr ADDR] [--live] [--config PATH]\n\
+                           NDJSON server: one Action or {\"action\":...,\"confirmed\":bool} per line -> verdict JSON\n\
+                           dry-run by default; --live sends real input (windows only)\n\
   help                     show this help\n\
 flags:\n\
   --live                   dispatch real input instead of dry-run (windows only)\n\
+  --addr ADDR              serve listen address (default: 127.0.0.1:4319)\n\
   --task TEXT              task text for the brain (omit for demo fixture actions)\n\
   --config PATH            guardrails.toml path (default: ./guardrails.toml if present)\n\
   --notes PATH             run-notes.md path (default: $OPEN_SKYDRIVE_NOTES or ./run-notes.md)\n\
@@ -630,6 +634,222 @@ fn run_cmd(args: &[String]) -> i32 {
     0
 }
 
+/// Map GuardedActuator error strings back to wire verdicts.
+/// Formats: "blocked:{rule}:{reason}" | "confirm-required:{rule}:{reason}" | "invalid-action:{reason}".
+fn verdict_from_err(e: &str) -> GuardVerdict {
+    fn split_rule(s: &str) -> (&str, &str) {
+        match s.split_once(':') {
+            Some((r, rest)) => (r, rest),
+            None => (s, ""),
+        }
+    }
+    if let Some(rest) = e.strip_prefix("confirm-required:") {
+        let (rule, reason) = split_rule(rest);
+        GuardVerdict::confirm(rule, reason)
+    } else if let Some(rest) = e.strip_prefix("blocked:") {
+        let (rule, reason) = split_rule(rest);
+        GuardVerdict::block(rule, reason)
+    } else if let Some(reason) = e.strip_prefix("invalid-action:") {
+        GuardVerdict::block("invalid-action", reason)
+    } else {
+        GuardVerdict::block("error", e)
+    }
+}
+
+fn response_json(r: &ActionResponse) -> String {
+    serde_json::to_string(r).unwrap_or_else(|_| "{}".to_string())
+}
+
+/// One NDJSON line in -> one JSON verdict out. Bare Action JSON is accepted
+/// (envelope confirmed=false). Confirm-gated actions dispatch only when the
+/// envelope carries confirmed=true (client-side human confirmation).
+fn handle_line<A: Actuator>(line: &str, guarded: &mut GuardedActuator<A>, ctx: &Ctx) -> String {
+    let env = match serde_json::from_str::<ActionEnvelope>(line) {
+        Ok(e) => e,
+        Err(_) => match serde_json::from_str::<Action>(line) {
+            Ok(a) => ActionEnvelope::new(a),
+            Err(_) => {
+                return response_json(&ActionResponse::blocked(
+                    "bad-request",
+                    "unparseable action json",
+                ))
+            }
+        },
+    };
+    guarded.ctx = ctx.clone();
+    match guarded.dispatch(&env.action) {
+        Ok(()) => response_json(&ActionResponse {
+            verdict: GuardVerdict::allow(),
+            dispatched: true,
+        }),
+        Err(e) if e.starts_with("confirm-required:") => {
+            if env.confirmed {
+                match guarded.dispatch_confirmed(&env.action) {
+                    Ok(()) => response_json(&ActionResponse {
+                        verdict: GuardVerdict::allow(),
+                        dispatched: true,
+                    }),
+                    Err(e2) => response_json(&ActionResponse {
+                        verdict: verdict_from_err(&e2),
+                        dispatched: false,
+                    }),
+                }
+            } else {
+                response_json(&ActionResponse {
+                    verdict: verdict_from_err(&e),
+                    dispatched: false,
+                })
+            }
+        }
+        Err(e) => response_json(&ActionResponse {
+            verdict: verdict_from_err(&e),
+            dispatched: false,
+        }),
+    }
+}
+
+struct ServeOpts {
+    addr: String,
+    config: Option<String>,
+    live: bool,
+}
+
+fn parse_serve_args(args: &[String]) -> Result<ServeOpts, i32> {
+    let mut opts = ServeOpts {
+        addr: "127.0.0.1:4319".to_string(),
+        config: None,
+        live: false,
+    };
+    let usage_err = |msg: &str| -> i32 {
+        eprintln!("{msg}\n{}", usage());
+        2
+    };
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        let inline_val = |flag: &str| -> Option<String> {
+            a.strip_prefix(&format!("{flag}=")).map(|s| s.to_string())
+        };
+        if a == "--live" {
+            opts.live = true;
+        } else if a == "--addr" || inline_val("--addr").is_some() {
+            if let Some(v) = inline_val("--addr") {
+                opts.addr = v;
+            } else {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => opts.addr = v.clone(),
+                    None => return Err(usage_err("usage: --addr requires ADDR")),
+                }
+            }
+        } else if a == "--config" || inline_val("--config").is_some() {
+            if let Some(v) = inline_val("--config") {
+                opts.config = Some(v);
+            } else {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => opts.config = Some(v.clone()),
+                    None => return Err(usage_err("usage: --config requires PATH")),
+                }
+            }
+        } else {
+            return Err(usage_err(&format!("unknown flag: {a}")));
+        }
+        i += 1;
+    }
+    Ok(opts)
+}
+
+fn handle_conn<A: Actuator>(
+    stream: std::net::TcpStream,
+    guarded: &mut GuardedActuator<A>,
+    ctx: &Ctx,
+) {
+    use std::io::{BufRead, BufReader, Write};
+    let mut reader = match stream.try_clone() {
+        Ok(s) => BufReader::new(s),
+        Err(_) => return,
+    };
+    let mut writer = stream;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let resp = handle_line(t, guarded, ctx);
+        if writeln!(writer, "{resp}").is_err() || writer.flush().is_err() {
+            break;
+        }
+    }
+}
+
+fn serve_loop<A: Actuator>(
+    listener: std::net::TcpListener,
+    guarded: &mut GuardedActuator<A>,
+    ctx: &Ctx,
+) -> i32 {
+    for stream in listener.incoming() {
+        match stream {
+            Ok(s) => handle_conn(s, guarded, ctx),
+            Err(e) => eprintln!("[serve] accept error: {e}"),
+        }
+    }
+    0
+}
+
+fn serve_cmd(args: &[String]) -> i32 {
+    let opts = match parse_serve_args(args) {
+        Ok(o) => o,
+        Err(code) => return code,
+    };
+    let (policy, path) = match load_policy(opts.config.as_deref()) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("[config] {e}");
+            return 1;
+        }
+    };
+    let listener = match std::net::TcpListener::bind(&opts.addr) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("[serve] bind {} failed: {e}", opts.addr);
+            return 1;
+        }
+    };
+    println!(
+        "[serve] listening addr={} config={path} live={} (NDJSON per line; Ctrl-C to stop)",
+        listener
+            .local_addr()
+            .map(|a| a.to_string())
+            .unwrap_or_else(|_| opts.addr.clone()),
+        opts.live
+    );
+    let guard = Arc::new(Guardrails::new(policy));
+    let ctx = Ctx::default();
+    if opts.live {
+        #[cfg(windows)]
+        {
+            let mut g = GuardedActuator::new(WinSendInput::new(), guard, Ctx::default());
+            serve_loop(listener, &mut g, &ctx)
+        }
+        #[cfg(not(windows))]
+        {
+            eprintln!("[serve] --live unsupported on this platform");
+            1
+        }
+    } else {
+        let mut g = GuardedActuator::new(DryRunActuator::default(), guard, Ctx::default());
+        serve_loop(listener, &mut g, &ctx)
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let code = match args.get(1).map(|s| s.as_str()) {
@@ -638,6 +858,7 @@ fn main() {
         Some("doctor") => doctor_cmd(),
         Some("config") => config_cmd(&args[2..]),
         Some("run") => run_cmd(&args[2..]),
+        Some("serve") => serve_cmd(&args[2..]),
         Some("help") | Some("-h") | Some("--help") => {
             println!("{}", usage());
             0
@@ -807,5 +1028,86 @@ mod tests {
         assert!(!parse_confirm_answer("n"));
         assert!(!parse_confirm_answer("yeah"));
         assert!(!parse_confirm_answer("yess"));
+    }
+
+    fn guarded_dry(ctx: Ctx) -> GuardedActuator<DryRunActuator> {
+        GuardedActuator::new(
+            DryRunActuator::default(),
+            Arc::new(Guardrails::default()),
+            ctx,
+        )
+    }
+    fn parse_resp(s: &str) -> ActionResponse {
+        serde_json::from_str(s).expect("response json")
+    }
+
+    #[test]
+    fn serve_bare_and_envelope_click_dispatch() {
+        let mut g = guarded_dry(Ctx::default());
+        let r = parse_resp(&handle_line(
+            r#"{"verb":"click","x":1,"y":2}"#,
+            &mut g,
+            &Ctx::default(),
+        ));
+        assert!(r.dispatched);
+        assert_eq!(r.verdict.decision, open_skydive_ipc::Decision::Allow);
+        assert_eq!(g.inner.log.len(), 1);
+        let r2 = parse_resp(&handle_line(
+            r#"{"action":{"verb":"click","x":3,"y":4}}"#,
+            &mut g,
+            &Ctx::default(),
+        ));
+        assert!(r2.dispatched);
+        assert_eq!(g.inner.log.len(), 2);
+    }
+
+    #[test]
+    fn serve_confirm_requires_envelope_confirmation() {
+        let ctx = Ctx {
+            target_label: "Pay Now checkout".into(),
+            ..Default::default()
+        };
+        let mut g = guarded_dry(ctx.clone());
+        let r = parse_resp(&handle_line(
+            r#"{"verb":"click","x":1,"y":2}"#,
+            &mut g,
+            &ctx,
+        ));
+        assert!(!r.dispatched);
+        assert_eq!(r.verdict.decision, open_skydive_ipc::Decision::Confirm);
+        assert!(g.inner.log.is_empty());
+        let r2 = parse_resp(&handle_line(
+            r#"{"action":{"verb":"click","x":1,"y":2},"confirmed":true}"#,
+            &mut g,
+            &ctx,
+        ));
+        assert!(r2.dispatched);
+        assert_eq!(g.inner.log.len(), 1);
+    }
+
+    #[test]
+    fn serve_blocks_secure_invalid_and_garbage() {
+        let secure = Ctx {
+            target_secure: true,
+            ..Default::default()
+        };
+        let mut g = guarded_dry(secure.clone());
+        let r = parse_resp(&handle_line(
+            r#"{"verb":"click","x":1,"y":2}"#,
+            &mut g,
+            &secure,
+        ));
+        assert!(!r.dispatched);
+        assert_eq!(r.verdict.rule.as_deref(), Some("secure-field"));
+        let mut g2 = guarded_dry(Ctx::default());
+        let r2 = parse_resp(&handle_line(
+            r#"{"verb":"click","x":1}"#,
+            &mut g2,
+            &Ctx::default(),
+        ));
+        assert_eq!(r2.verdict.rule.as_deref(), Some("invalid-action"));
+        let r3 = parse_resp(&handle_line("not json", &mut g2, &Ctx::default()));
+        assert_eq!(r3.verdict.rule.as_deref(), Some("bad-request"));
+        assert!(g.inner.log.is_empty() && g2.inner.log.is_empty());
     }
 }

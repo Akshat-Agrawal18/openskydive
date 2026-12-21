@@ -266,6 +266,44 @@ impl GuardVerdict {
     }
 }
 
+/// Client -> serve loop request: one Action per line (NDJSON).
+/// Bare Action JSON is also accepted by the server (envelope confirmed=false).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ActionEnvelope {
+    pub action: Action,
+    #[serde(default)]
+    pub confirmed: bool,
+}
+impl ActionEnvelope {
+    pub fn new(action: Action) -> Self {
+        Self {
+            action,
+            confirmed: false,
+        }
+    }
+    pub fn confirmed(action: Action) -> Self {
+        Self {
+            action,
+            confirmed: true,
+        }
+    }
+}
+
+/// Serve loop -> client response: verdict plus whether anything was dispatched.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ActionResponse {
+    pub verdict: GuardVerdict,
+    pub dispatched: bool,
+}
+impl ActionResponse {
+    pub fn blocked(rule: &str, reason: &str) -> Self {
+        Self {
+            verdict: GuardVerdict::block(rule, reason),
+            dispatched: false,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -510,5 +548,56 @@ mod tests {
     fn from_json_error_is_string() {
         assert!(Action::from_json("not json").is_err());
         assert!(Action::from_json("{}").is_err());
+    }
+
+    #[test]
+    fn envelope_round_trip_confirmed_states() {
+        let unconfirmed = ActionEnvelope::new(Action::click(1.0, 2.0));
+        assert!(!unconfirmed.confirmed);
+        let json = serde_json::to_string(&unconfirmed).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ActionEnvelope>(&json).unwrap(),
+            unconfirmed
+        );
+        let confirmed = ActionEnvelope::confirmed(Action::click(1.0, 2.0));
+        assert!(confirmed.confirmed);
+        let json = serde_json::to_string(&confirmed).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ActionEnvelope>(&json).unwrap(),
+            confirmed
+        );
+    }
+
+    #[test]
+    fn envelope_minimal_defaults_confirmed_false() {
+        let e: ActionEnvelope =
+            serde_json::from_str(r#"{"action":{"verb":"click","x":1,"y":2}}"#).unwrap();
+        assert!(!e.confirmed);
+        assert_eq!(e.action, Action::click(1.0, 2.0));
+    }
+
+    #[test]
+    fn bare_action_still_parses() {
+        let a = Action::from_json(r#"{"verb":"click","x":1,"y":2}"#).unwrap();
+        assert_eq!(a, Action::click(1.0, 2.0));
+    }
+
+    #[test]
+    fn action_response_blocked_shape() {
+        let r = ActionResponse::blocked("no-secure", "secure field");
+        assert_eq!(r.verdict.decision, Decision::Block);
+        assert!(!r.dispatched);
+        assert_eq!(r.verdict.rule.as_deref(), Some("no-secure"));
+        assert_eq!(r.verdict.reason.as_deref(), Some("secure field"));
+        let json = serde_json::to_string(&r).unwrap();
+        assert_eq!(serde_json::from_str::<ActionResponse>(&json).unwrap(), r);
+        assert!(json.contains("\"block\""), "{json}");
+    }
+
+    #[test]
+    fn envelope_confirmed_true_wire_key() {
+        let e = ActionEnvelope::confirmed(Action::click(1.0, 2.0));
+        let json = serde_json::to_string(&e).unwrap();
+        assert!(json.contains("\"confirmed\":true"), "{json}");
     }
 }
