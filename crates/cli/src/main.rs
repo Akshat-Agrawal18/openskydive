@@ -980,32 +980,93 @@ fn parse_serve_args(args: &[String]) -> Result<ServeOpts, i32> {
     Ok(opts)
 }
 
+/// Serve hardening: one NDJSON line is capped (no unbounded buffering of a
+/// newline-less stream) and an idle connection cannot pin the sequential
+/// accept loop forever.
+const SERVE_MAX_LINE_BYTES: usize = 1 << 20;
+const SERVE_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+enum LineRead {
+    Line(String),
+    TooLarge,
+    Eof,
+}
+
+/// Read one `\n`-terminated line, capped at `cap` bytes (including the
+/// newline). A final partial line at EOF is returned as a line (matching
+/// the previous read_line behavior); read errors act as EOF.
+fn read_capped_line<R: std::io::BufRead>(r: &mut R, cap: usize) -> LineRead {
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        let (chunk, hit_nl, consumed): (Vec<u8>, bool, usize) = {
+            let avail = match r.fill_buf() {
+                Ok(c) => c,
+                Err(_) => {
+                    return if buf.is_empty() {
+                        LineRead::Eof
+                    } else {
+                        LineRead::Line(String::from_utf8_lossy(&buf).into_owned())
+                    }
+                }
+            };
+            if avail.is_empty() {
+                return if buf.is_empty() {
+                    LineRead::Eof
+                } else {
+                    LineRead::Line(String::from_utf8_lossy(&buf).into_owned())
+                };
+            }
+            match avail.iter().position(|&b| b == b'\n') {
+                Some(pos) => (avail[..=pos].to_vec(), true, pos + 1),
+                None => (avail.to_vec(), false, avail.len()),
+            }
+        };
+        buf.extend_from_slice(&chunk);
+        r.consume(consumed);
+        if buf.len() > cap {
+            return LineRead::TooLarge;
+        }
+        if hit_nl {
+            return LineRead::Line(String::from_utf8_lossy(&buf).into_owned());
+        }
+    }
+}
+
 fn handle_conn<A: Actuator>(
     stream: std::net::TcpStream,
     guarded: &mut GuardedActuator<A>,
     ctx: &Ctx,
 ) {
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{BufReader, Write};
+    let _ = stream.set_read_timeout(Some(SERVE_IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(SERVE_IO_TIMEOUT));
     let mut reader = match stream.try_clone() {
         Ok(s) => BufReader::new(s),
         Err(_) => return,
     };
     let mut writer = stream;
-    let mut line = String::new();
     loop {
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) => break,
-            Ok(_) => {}
-            Err(_) => break,
-        }
-        let t = line.trim();
-        if t.is_empty() {
-            continue;
-        }
-        let resp = handle_line(t, guarded, ctx);
-        if writeln!(writer, "{resp}").is_err() || writer.flush().is_err() {
-            break;
+        match read_capped_line(&mut reader, SERVE_MAX_LINE_BYTES) {
+            LineRead::Eof => break,
+            LineRead::TooLarge => {
+                let resp = response_json(&ActionResponse::blocked(
+                    "line-too-large",
+                    "line exceeds 1048576 bytes",
+                ));
+                let _ = writeln!(writer, "{resp}");
+                let _ = writer.flush();
+                break;
+            }
+            LineRead::Line(line) => {
+                let t = line.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                let resp = handle_line(t, guarded, ctx);
+                if writeln!(writer, "{resp}").is_err() || writer.flush().is_err() {
+                    break;
+                }
+            }
         }
     }
 }
@@ -1323,6 +1384,28 @@ mod tests {
     }
     fn parse_resp(s: &str) -> ActionResponse {
         serde_json::from_str(s).expect("response json")
+    }
+
+    #[test]
+    fn read_capped_line_cases() {
+        use std::io::Cursor;
+        // two newline-terminated lines, then EOF
+        let mut c = Cursor::new(b"one\ntwo\n".to_vec());
+        assert!(matches!(read_capped_line(&mut c, 64), LineRead::Line(ref s) if s == "one\n"));
+        assert!(matches!(read_capped_line(&mut c, 64), LineRead::Line(ref s) if s == "two\n"));
+        assert!(matches!(read_capped_line(&mut c, 64), LineRead::Eof));
+        // partial final line at EOF is still a line
+        let mut c = Cursor::new(b"partial".to_vec());
+        assert!(matches!(read_capped_line(&mut c, 64), LineRead::Line(ref s) if s == "partial"));
+        assert!(matches!(read_capped_line(&mut c, 64), LineRead::Eof));
+        // over cap (incl newline) -> TooLarge; exactly cap -> Line
+        let mut c = Cursor::new(b"12345\n".to_vec());
+        assert!(matches!(read_capped_line(&mut c, 5), LineRead::TooLarge));
+        let mut c = Cursor::new(b"1234\n".to_vec());
+        assert!(matches!(read_capped_line(&mut c, 5), LineRead::Line(_)));
+        // newline-less stream over cap -> TooLarge (does not buffer forever)
+        let mut c = Cursor::new(vec![b'a'; 1000]);
+        assert!(matches!(read_capped_line(&mut c, 64), LineRead::TooLarge));
     }
 
     #[test]
