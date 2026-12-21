@@ -13,9 +13,9 @@ use std::sync::Arc;
 use open_skydive_a11y::WinUiaProvider;
 #[cfg(windows)]
 use open_skydive_actuator::WinSendInput;
-use open_skydive_capture::{frame_to_bmp, platform_capture, ScreenCapture};
+use open_skydive_capture::{frame_to_bmp, platform_capture};
 #[cfg(windows)]
-use open_skydive_capture::{CpuDiff, WinGdiCapture};
+use open_skydive_capture::{CpuDiff, ScreenCapture, WinGdiCapture};
 
 use open_skydive_brain::BrainBackend;
 
@@ -501,7 +501,9 @@ fn snapshot_nodes() -> Vec<A11yNode> {
 fn save_screenshot(explicit: Option<&str>) {
     let path = explicit.unwrap_or("open-skydive-shot.bmp");
     let cap = platform_capture();
-    match cap.grab() {
+    // UFCS: trait object call without importing the trait (unused-import
+    // lint on non-Windows otherwise).
+    match open_skydive_capture::ScreenCapture::grab(&*cap) {
         Ok(frame) => {
             let bmp = frame_to_bmp(&frame);
             match std::fs::write(path, &bmp) {
