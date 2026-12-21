@@ -243,8 +243,8 @@ mod win {
                 }
                 // Guard dropped here on return paths below; BGRA -> RGBA swap
                 // in place (no second full-frame allocation/copy).
-                for px in rgba_bgra.chunks_exact_mut(4) {
-                    px.swap(0, 2);
+                for i in (0..rgba_bgra.len()).step_by(4) {
+                    rgba_bgra.swap(i, i + 2);
                 }
                 let rgba = rgba_bgra;
                 CapturedFrame::new(screen_w as u32, screen_h as u32, rgba)
@@ -303,8 +303,8 @@ mod t {
         // 4x4, changes at (3,0) and (1,3) -> bbox x=1,y=0,w=3,h=4
         let prev = vec![0u8; 4 * 4 * 4];
         let mut cur = prev.clone();
-        cur[(0 * 4 + 3) * 4] = 9;
-        cur[(3 * 4 + 1) * 4 + 2] = 7;
+        cur[12] = 9; // pixel (3,0) byte 0: (0*4+3)*4
+        cur[54] = 7; // pixel (1,3) byte 2: (3*4+1)*4+2
         let r = c.dirty_rects_rgba(&prev, &cur, 4, 4);
         assert_eq!(
             r,
