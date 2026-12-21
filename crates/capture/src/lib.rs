@@ -15,14 +15,20 @@ impl CaptureSource for CpuDiff {
         let mut min = (usize::MAX, usize::MAX);
         let mut max = (0usize, 0usize);
         let mut any = false;
-        for (i, (a, b)) in prev.iter().zip(cur).enumerate() {
-            if a != b {
-                any = true;
-                let (x, y) = (i % w, i / w);
-                min.0 = min.0.min(x);
-                min.1 = min.1.min(y);
-                max.0 = max.0.max(x);
-                max.1 = max.1.max(y);
+        // Row-slice compare first (memcmp-fast skip of clean rows); only
+        // dirty rows scan per byte. Bounding-box result is unchanged.
+        for (y, (prow, crow)) in prev.chunks(w).zip(cur.chunks(w)).enumerate() {
+            if prow == crow {
+                continue;
+            }
+            for (x, (a, b)) in prow.iter().zip(crow).enumerate() {
+                if a != b {
+                    any = true;
+                    min.0 = min.0.min(x);
+                    min.1 = min.1.min(y);
+                    max.0 = max.0.max(x);
+                    max.1 = max.1.max(y);
+                }
             }
         }
         if any {
@@ -54,15 +60,24 @@ impl CpuDiff {
         let mut min = (usize::MAX, usize::MAX);
         let mut max = (0usize, 0usize);
         let mut any = false;
-        for px in 0..(w * h) {
-            let base = px * 4;
-            if prev[base..base + 4] != cur[base..base + 4] {
-                any = true;
-                let (x, y) = (px % w, px / w);
-                min.0 = min.0.min(x);
-                min.1 = min.1.min(y);
-                max.0 = max.0.max(x);
-                max.1 = max.1.max(y);
+        // Row-slice compare skips clean rows at memcmp speed; dirty rows
+        // scan per pixel. Same single bounding rect as the naive scan.
+        let row = w * 4;
+        for y in 0..h {
+            let s = y * row;
+            let (prow, crow) = (&prev[s..s + row], &cur[s..s + row]);
+            if prow == crow {
+                continue;
+            }
+            for x in 0..w {
+                let b = x * 4;
+                if prow[b..b + 4] != crow[b..b + 4] {
+                    any = true;
+                    min.0 = min.0.min(x);
+                    min.1 = min.1.min(y);
+                    max.0 = max.0.max(x);
+                    max.1 = max.1.max(y);
+                }
             }
         }
         if any {
@@ -226,14 +241,12 @@ mod win {
                 if lines == 0 {
                     return Err("GetDIBits failed (0 lines)".into());
                 }
-                // Guard dropped here on return paths below; BGRA -> RGBA swap.
-                let mut rgba = vec![0u8; rgba_bgra.len()];
-                for i in (0..rgba_bgra.len()).step_by(4) {
-                    rgba[i] = rgba_bgra[i + 2];
-                    rgba[i + 1] = rgba_bgra[i + 1];
-                    rgba[i + 2] = rgba_bgra[i];
-                    rgba[i + 3] = rgba_bgra[i + 3];
+                // Guard dropped here on return paths below; BGRA -> RGBA swap
+                // in place (no second full-frame allocation/copy).
+                for px in rgba_bgra.chunks_exact_mut(4) {
+                    px.swap(0, 2);
                 }
+                let rgba = rgba_bgra;
                 CapturedFrame::new(screen_w as u32, screen_h as u32, rgba)
             }
         }
@@ -283,6 +296,39 @@ mod t {
         );
         // length mismatch
         assert!(c.dirty_rects_rgba(&prev, &[0u8; 4], 3, 2).is_empty());
+    }
+    #[test]
+    fn dirty_rgba_bbox_across_rows_skips_clean() {
+        let c = CpuDiff;
+        // 4x4, changes at (3,0) and (1,3) -> bbox x=1,y=0,w=3,h=4
+        let prev = vec![0u8; 4 * 4 * 4];
+        let mut cur = prev.clone();
+        cur[(0 * 4 + 3) * 4] = 9;
+        cur[(3 * 4 + 1) * 4 + 2] = 7;
+        let r = c.dirty_rects_rgba(&prev, &cur, 4, 4);
+        assert_eq!(
+            r,
+            vec![Rect {
+                x: 1.0,
+                y: 0.0,
+                w: 3.0,
+                h: 4.0
+            }]
+        );
+        // 1-byte diff path: same bbox logic over rows
+        let p1 = vec![0u8; 16];
+        let mut c1 = p1.clone();
+        c1[3] = 1; // (3,0) at w=4
+        c1[13] = 1; // (1,3)
+        assert_eq!(
+            c.dirty_rects(&p1, &c1, 4, 4),
+            vec![Rect {
+                x: 1.0,
+                y: 0.0,
+                w: 3.0,
+                h: 4.0
+            }]
+        );
     }
     #[test]
     fn captured_frame_bad_len() {
