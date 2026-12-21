@@ -2,9 +2,16 @@ name: build
 on:
   push:
   pull_request:
+# Push-per-commit workflow: superseded runs on the same ref are cancelled
+# instead of running to a failure conclusion (and emailing about each
+# intermediate commit). Only the newest push per ref runs to completion.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   build:
     strategy:
+      fail-fast: false
       matrix:
         include:
           - target: x86_64-pc-windows-msvc
