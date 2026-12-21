@@ -530,7 +530,30 @@ fn run_cmd(args: &[String]) -> i32 {
                         println!("  allow [{tag}] {:?} -> dispatched ({mode})", action.verb);
                     }
                     Err(e) if e.starts_with("confirm-required:") => {
-                        if live && prompt_confirm(action, &e) {
+                        // Live: HUD confirm window first (Windows), stdin prompt as
+                        // fallback. Dry-run: never dispatch confirms.
+                        let mut user_yes = false;
+                        if live {
+                            #[cfg(windows)]
+                            {
+                                let asked = match &mut win_overlay {
+                                    Some(o) => o.confirm(
+                                        &format!("{:?} [{tag}] {e}", action.verb),
+                                        std::time::Duration::from_secs(30),
+                                    ),
+                                    None => None,
+                                };
+                                user_yes = match asked {
+                                    Some(b) => b,
+                                    None => prompt_confirm(action, &e),
+                                };
+                            }
+                            #[cfg(not(windows))]
+                            {
+                                user_yes = prompt_confirm(action, &e);
+                            }
+                        }
+                        if user_yes {
                             match guarded.dispatch_confirmed(action) {
                                 Ok(()) => {
                                     allowed += 1;
@@ -547,7 +570,7 @@ fn run_cmd(args: &[String]) -> i32 {
                         } else {
                             confirmed += 1;
                             println!(
-                                "  CONFIRM-SKIP [{tag}] {e} (dry-run never dispatches confirms; --live prompts)"
+                                "  CONFIRM-SKIP [{tag}] {e} (not confirmed; dry-run never dispatches, --live needs overlay Y or stdin y)"
                             );
                         }
                     }
