@@ -118,12 +118,16 @@ allow_apps = []
   mouse/keyboard from the real user always wins.
 - **Dry-run default:** `run` without `--live` dispatches to `DryRunActuator`
   only. Real `SendInput` requires `--live` on Windows.
-- **Serve mode:** `serve` speaks NDJSON over TCP — one `Action` or
-  `{"action":…,"confirmed":bool}` per line, verdict JSON back. Same
-  validation + guardrails gate; confirm-gated actions dispatch only with
-  `"confirmed":true`. Dry-run unless `--live`. Lines are capped at 1 MiB
-  (over-cap → `line-too-large` block + close) and idle connections time out
-  after 60 s.
+- **Serve mode:** `serve` speaks NDJSON over TCP (`--addr`) or a local
+  socket (`--unix PATH`: AF_UNIX on Unix, named pipe `\\.\pipe\<label>` on
+  Windows) — one `Action` or `{"action":…,"confirmed":bool}` per line,
+  verdict JSON back. Same validation + guardrails gate; confirm-gated
+  actions dispatch only with `"confirmed":true`. Dry-run unless `--live`.
+  Lines are capped at 1 MiB (over-cap → `line-too-large` block + close) and
+  idle TCP/unix connections time out after 60 s.
+- **Agent loop:** `run --steps N` (1–20, default 1) iterates
+  perceive→act; steps after the first re-snapshot the a11y tree and send
+  only the delta (added/changed nodes) to the brain.
 - **History:** `history [--notes PATH] [--limit N]` prints recorded runs
   newest-first from the store DB.
 - **Live probe:** `doctor --live-probe` times capture grab/diff, the full

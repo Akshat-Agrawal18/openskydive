@@ -252,6 +252,11 @@ not `Option<>`, `CoCreateInstance(&CUIAutomation,…)` not `::new()`,
 | `feat(shot):` | v4 screenshot BMP |
 | `chore(release):` | v4 0.4.0 bump |
 | `docs:` (v4 entry) | v4 docs |
+| `feat(run):` | v5 agent loop |
+| `feat(serve):` | v5 --unix socket |
+| `chore(deps):` | v5 lockfile |
+| `chore(release):` | v5 0.5.0 bump |
+| `docs:` (v5 entry) | v5 docs |
 
 Exact hashes: `git log --oneline`.
 
@@ -412,6 +417,32 @@ Evidence: `cargo test --workspace` → **107 passed** (capture 4→6, bench
 overlay 3); clippy `-D warnings` clean Windows; fmt clean. Tag + Release
 after CI on this HEAD is green. `--live` still never executed.
 
+## v5 (0.5.0) — agent loop + local-socket serve (2026-12-21)
+
+Frontier-paradigm pass: iterative perceive-act loop and local IPC socket.
+Every commit pushed immediately. Chunks: `39cf6df` run loop · `3c2fa13`
+serve --unix · `4c24e5a` lockfile · `5b2004e` 0.5.0 bump · docs after.
+
+- **Perceive-act loop** (`39cf6df`): `run --steps N` (1..=20, default 1 =
+  prior behavior). Step 0 = snapshot+brain as before (prefetch included);
+  steps >0 re-snapshot, send only `delta_nodes` JSON to the brain (demo
+  mode: observe-only Screenshot), counts accumulate into one store record.
+  Host: `--steps 2` demo — step1 delta 62/801 nodes, allowed=3, exit codes
+  verified (`--steps 0` → 2).
+- **Serve --unix** (`3c2fa13`): local socket beside TCP. Unix = AF_UNIX
+  (std); Windows = named pipe byte-mode loop (std AF_UNIX is
+  feature-unstable on Windows) handled as File through the same generic
+  `DupStream` handler + capped lines + guard gate. `--addr`+`--unix` →
+  usage exit 2. Host pipe smoke: click→allow/dispatched,
+  garbage→block/bad-request. Lockfile in its own commit (`4c24e5a`).
+
+Evidence: `cargo test --workspace` → **110 passed** (cli 15→18; capture 6,
+bench 4, guardrails 15, ipc 14, brain 33, store 9, actuator 5, a11y 3,
+overlay 3); clippy `-D warnings` clean Windows + Linux-target pure crates;
+fmt clean. Tag + Release after CI on this HEAD is green. `--live` still
+never executed; loop behavior with a real brain provider is unverified on
+this host (no provider keys) — demo path + parser/unit verified.
+
 ---
 
 ## Remaining / not done (honest list)
@@ -421,8 +452,8 @@ after CI on this HEAD is green. `--live` still never executed.
   Both are typed-error stubs today; CI type-checks only.
 - Tier-2 confirm: dry-run skips safely; `--live` asks the HUD window first
   (Windows, Y/N/Esc), then stdin (fail-closed). Biometric confirm not wired.
-- Transport: NDJSON TCP serve landed (v2). Shared-memory ring + WebRTC (§3)
-  still not implemented.
+- Transport: NDJSON over TCP + local socket (`--unix`: AF_UNIX/named pipe)
+  landed (v2+v5). Shared-memory frame ring + WebRTC (§3) still not implemented.
 - Overlay paint draws rects+labels+canvas polylines now (v3); no demo GIF yet.
 - `--live` path compiled + unit-tested (Wait-0/pre-send errors) but never
   benchmarked end-to-end by design; perception→click latency/CPM targets
@@ -436,4 +467,6 @@ after CI on this HEAD is green. `--live` still never executed.
    CI-only unverified work — label claims accordingly).
 2. Shared-memory frame ring / WebRTC transport (§3) on top of NDJSON serve.
 3. Demo GIF for the README (overlay + doctor probe output).
-4. A11y delta extraction (snapshot is full-tree today; ~2s at ~900 nodes).
+4. A11y event-driven delta (snapshot is still a full-tree walk per step,
+   ~2s at ~900 nodes; delta *sending* landed in v5, delta *extraction*
+   from UIA events has not).
