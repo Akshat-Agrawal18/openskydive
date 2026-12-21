@@ -26,11 +26,11 @@ real input is sent only with explicit `--live` on Windows.
 | Windows capture (GDI) | Implemented (`WinGdiCapture`, `CpuDiff::dirty_rects_rgba`) |
 | Windows a11y (UIA) | Implemented (`WinUiaProvider::snapshot_result`) |
 | Windows actuator (SendInput) | Implemented (`WinSendInput`), behind guardrails + `--live` |
-| Windows overlay | Implemented minimal paint (`WinOverlay`); CLI uses `HeadlessOverlay` |
+| Windows overlay + HUD confirm | Implemented paint (`WinOverlay`); CLI creates it in `run` (headless fallback) and `--live` confirms via Y/N/Esc window (30 s, fail-closed) with stdin fallback |
 | macOS / Linux backends | Compile-checked in CI only; runtime backends are typed-error stubs (`UnsupportedCapture`, `UnsupportedActuator`, UIA unsupported) — ScreenCaptureKit/AX/CGEvent and PipeWire/AT-SPI2/uinput not yet implemented |
 | Brain providers | OpenAI-compatible / Anthropic / Gemini / Ollama-fallback router via env (`brain::from_env`, `RouterBackend`); `LocalBackend` kept |
 | IPC wire | Serde JSON (`Action`, `A11yNode`, `FrameMeta`, `GuardVerdict`); shared-memory/WebRTC transport not implemented |
-| Store | `run-notes.md` runtime scratchpad + in-memory priority queue; SQLite still pending (tracked `notes.md` at repo root is the dev log, not runtime output) |
+| Store | SQLite-persistent priority queue + run history (rusqlite bundled, sibling `.db` next to notes) + `run-notes.md` scratchpad; memory-only fallback if DB cannot open (tracked `notes.md` at repo root is the dev log, not runtime output) |
 | CLI | `bench` / `doctor` / `config` / `run` / `help`; dry-run default |
 
 ## Build prerequisites
@@ -52,6 +52,7 @@ cargo run -p open-skydive-cli -- doctor
 cargo run -p open-skydive-cli -- run            # demo fixture actions, dry-run
 cargo run -p open-skydive-cli -- run --task "open settings"   # dry-run, needs a brain provider
 cargo run -p open-skydive-cli -- run --live     # windows only; never run blind
+cargo run -p open-skydive-cli -- serve --addr 127.0.0.1:4319   # NDJSON server, dry-run
 cargo run -p open-skydive-cli -- config
 cargo run -p open-skydive-cli -- help
 ```
@@ -108,20 +109,26 @@ allow_apps = []
   destructive intents (`rm -rf` family, `drop table`, `format c:`, …),
   denylisted domains/apps, active hard-stop.
 - **Tier 2 (confirm):** pay/checkout, send, delete, public-share targets.
-  Dry-run prints `CONFIRM-SKIP …` and never dispatches; `--live` prompts
-  `y`/`yes` per action (anything else, EOF included, skips — fail-closed).
+  Dry-run prints `CONFIRM-SKIP …` and never dispatches; `--live` asks via the
+  HUD confirm window first (Windows: Y/N/Esc, 30 s timeout), else stdin
+  `y`/`yes` (anything else, EOF included, skips — fail-closed).
 - **Physical override:** Esc+Esc (within 500ms) or pointer delta >5px aborts;
   mouse/keyboard from the real user always wins.
 - **Dry-run default:** `run` without `--live` dispatches to `DryRunActuator`
   only. Real `SendInput` requires `--live` on Windows.
+- **Serve mode:** `serve` speaks NDJSON over TCP — one `Action` or
+  `{"action":…,"confirmed":bool}` per line, verdict JSON back. Same
+  validation + guardrails gate; confirm-gated actions dispatch only with
+  `"confirmed":true`. Dry-run unless `--live`.
 - **Privacy:** zero raw AV retained on disk; secure-field values scrubbed
   (UIA provider drops password values); dry-run log records shape/length only,
   never text content. Provider/secret values are never printed by the CLI.
 
 ## Latency budgets (targets)
 
-Targets from `ARCHITECTURE.md` §4. Bench measures the guardrail-check and
-perception (CPU diff) paths only — these numbers are **not** claimed
+Targets from `ARCHITECTURE.md` §4. Bench measures the guardrail-check,
+perception (CPU diff), and synthetic pipeline (validate + guard + dry-run
+dispatch) paths only — these numbers are **not** claimed
 end-to-end latency.
 
 | Stage | Target |
@@ -144,9 +151,9 @@ end-to-end latency.
 | `crates/overlay` | Transparent HUD events (headless recorder + minimal Win overlay) |
 | `crates/brain` | API-first model router (env-selected providers, Ollama fallback) |
 | `crates/guardrails` | Tier-1 policy / Tier-2 confirm / physical override |
-| `crates/store` | `run-notes.md` runtime scratchpad + priority task queue (smaller = more urgent, FIFO tie-break); tracked root `notes.md` is the human dev log |
+| `crates/store` | `run-notes.md` scratchpad + SQLite-persistent priority queue (smaller = more urgent, FIFO tie-break) and run history; tracked root `notes.md` is the human dev log |
 | `crates/bench` | Synthetic guardrail-recall + perception benchmarks |
-| `crates/cli` | `open-skydive` binary (`bench`/`doctor`/`config`/`run`/`help`) |
+| `crates/cli` | `open-skydive` binary (`bench`/`doctor`/`config`/`run`/`serve`/`help`) |
 
 ## CI
 

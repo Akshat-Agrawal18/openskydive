@@ -232,6 +232,13 @@ not `Option<>`, `CoCreateInstance(&CUIAutomation,…)` not `::new()`,
 | `feat(cli):` | 3.1c |
 | `ci:` | 3.1d |
 | `docs:` (Phase 3.1 entry) | 3.1e |
+| `feat(store):` | v2 store |
+| `feat(serve):` | v2 serve |
+| `feat(overlay):` | v2 HUD confirm |
+| `feat(bench):` | v2 pipeline |
+| `fix(bench):` | v2 doc lint |
+| `chore(release):` | v2 0.2.0 bump |
+| `docs:` (v2 entry) | v2 docs |
 
 Exact hashes: `git log --oneline`.
 
@@ -292,6 +299,47 @@ Commits: `27f9b4e` fix(actuator) · `5075052` refactor(bench,brain) ·
   `-D warnings` on the 8 pure crates re-run locally green (brain/cli need
   CI's cc for `ring`). The new gate caught real defects on first use.
 
+## v2 (0.2.0) — persistence, transport, HUD confirm (2026-12-21)
+
+Scope: implement the Phase-3.1 remaining-list items verifiable on this host
+(macOS/Linux runtime backends still unverifiable here — stayed stubs).
+One focused commit per chunk throughout: `62d4c81` store · `b9757e2` serve ·
+`6a77ba0` overlay confirm · `d9f0024` bench pipeline · `132d356` bench doc-lint
+fix · `a07c42a` 0.2.0 bump · docs commit after this entry.
+
+- **Store SQLite** (`62d4c81`): rusqlite bundled; `tasks`+`runs` tables; queue
+  survives restart, pop deletes its row; memory-only fallback if DB open
+  fails (never panics); CLI records every run (`RunRecord`) and prints the
+  db path. 9 store tests incl. reopen persistence.
+- **Serve mode** (`b9757e2`): NDJSON over TCP; wire types
+  `ActionEnvelope{action,confirmed}` / `ActionResponse{verdict,dispatched}`
+  in ipc; bare `Action` accepted; same validate+guard gate; confirm-gated
+  dispatch only on `confirmed:true`. Socket smoke verified live with a
+  python client: allow→dispatched, missing-y→block/invalid-action,
+  garbage→block/bad-request.
+- **HUD confirm** (`6a77ba0`): `WinOverlay::confirm` keydown window
+  (Y/N/Esc, atomic state, timeout→`None` fail-closed; non-Windows `None`).
+  `--live` tries overlay (30 s) then stdin prompt. The lane agent died on
+  a usage limit after landing the implementation; orchestrator inspected
+  the diff and re-verified the env-gated timeout smoke. No `--live`
+  dispatch executed during v2 work — confirm flow is unit/env-gate
+  verified, not live-smoked, by design.
+- **Bench pipeline** (`d9f0024`, lint fix `132d356`): `run_pipeline` =
+  validate + guard + guarded dry-run dispatch only (perception/model/
+  transport excluded); CLI prints `pipeline_us`. Caught post-commit by the
+  clippy gate: doc-list continuation lint — fixed as its own commit.
+- **Release** (`a07c42a`): workspace `0.2.0`, CITATION synced. Tag + GitHub
+  Release after this docs commit, once CI on the new HEAD is green.
+
+Evidence: `cargo test --workspace` → **99 passed** (ipc 14, guardrails 15,
+brain 33, cli 10, store 9, bench 3, actuator 5, capture 4, a11y 3, overlay
+3); clippy `-D warnings` clean on Windows + Linux-target pure crates
+(store's bundled SQLite and brain's `ring` need CI's C compiler — local
+Linux cross-clippy only covers the 8 pure crates); fmt clean. Smokes:
+bench prints `pipeline_us`; doctor chain+diff; demo `run` creates the
+Windows overlay, records history (`db=run-notes.db`); serve socket
+round-trip above; `run --task` with no provider still typed-fails exit 1.
+
 ---
 
 ## Remaining / not done (honest list)
@@ -299,11 +347,10 @@ Commits: `27f9b4e` fix(actuator) · `5075052` refactor(bench,brain) ·
 - macOS runtime backends (ScreenCaptureKit / AX / CGEvent) — not implemented;
   Linux runtime (PipeWire-portal / AT-SPI2 / uinput) — not implemented.
   Both are typed-error stubs today; CI type-checks only.
-- Tier-2 confirm: dry-run skips safely; `--live` prompts on stdin
-  (fail-closed parser, Phase 3.1c). HUD-overlay/biometric confirm still
-  not wired — the overlay shows events but does not collect answers.
-- Transport: serde JSON wire exists; shared-memory ring + WebRTC/WS (§3)
-  not implemented. SQLite in `store` not implemented (scratchpad + heap).
+- Tier-2 confirm: dry-run skips safely; `--live` asks the HUD window first
+  (Windows, Y/N/Esc), then stdin (fail-closed). Biometric confirm not wired.
+- Transport: NDJSON TCP serve landed (v2). Shared-memory ring + WebRTC (§3)
+  still not implemented.
 - Overlay paint is minimal (rects + caption); canvas drawing unimplemented.
 - `--live` path compiled + unit-tested (Wait-0/pre-send errors) but never
   benchmarked end-to-end by design; perception→click latency/CPM targets
@@ -313,8 +360,8 @@ Commits: `27f9b4e` fix(actuator) · `5075052` refactor(bench,brain) ·
 
 ## Next-step candidates
 
-1. Push to GitHub → watch 3-target CI (first real mac/linux compile signal
-   for brain+cli incl. `ring`).
-2. HUD confirm wiring: overlay Stop/confirm key → `Guardrails` verdict loop.
-3. macOS/Linux backend spikes behind the existing traits.
-4. `doctor --live-probe` opt-in grab+snapshot latency print vs §4 budgets.
+1. macOS/Linux backend spikes behind the existing traits (needs a host or
+   CI-only unverified work — label claims accordingly).
+2. `doctor --live-probe` opt-in grab+snapshot latency print vs §4 budgets.
+3. Shared-memory frame ring / WebRTC transport (§3) on top of NDJSON serve.
+4. Overlay canvas drawing; demo GIF for the README.
