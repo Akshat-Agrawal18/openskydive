@@ -125,10 +125,21 @@ pub fn guardrail_recall() -> (usize, usize) {
 /// Synthetic perception: 320x200 RGBA buffers, moving 8x8 block, CpuDiff timing.
 /// Returns average microseconds per iteration. `perception_us(0)` returns 0.0.
 pub fn perception_us(iters: usize) -> f64 {
-    if iters == 0 {
+    perception_sized(iters, 320, 200)
+}
+
+/// Same synthetic moving-block diff at an arbitrary frame size (e.g.
+/// 1920x1080 full-res). Returns 0.0 for zero iters or frames smaller than
+/// the 8x8 moving block. Buffers are w*h*4 bytes x2 — keep iters modest
+/// at large sizes (50 iters at 1080p ≈ 400MB of memcmp traffic).
+pub fn perception_fullres_us(iters: usize, w: usize, h: usize) -> f64 {
+    perception_sized(iters, w, h)
+}
+
+fn perception_sized(iters: usize, w: usize, h: usize) -> f64 {
+    if iters == 0 || w < 8 || h < 8 {
         return 0.0;
     }
-    let (w, h) = (320usize, 200usize);
     let diff = CpuDiff;
     let mut prev = vec![0u8; w * h * 4];
     let mut cur = vec![0u8; w * h * 4];
@@ -189,6 +200,16 @@ mod tests {
         let r0 = run_pipeline(0);
         assert_eq!(r0.iters, 0);
         assert!(r0.avg_us.is_finite());
+    }
+
+    #[test]
+    fn perception_fullres_positive_and_tiny_zero() {
+        let v = perception_fullres_us(20, 1920, 1080);
+        assert!(v > 0.0 && v.is_finite(), "fullres_us={v}");
+        assert_eq!(perception_fullres_us(10, 4, 4), 0.0);
+        assert_eq!(perception_fullres_us(0, 1920, 1080), 0.0);
+        // sized helper agrees with the 320x200 entry point's contract
+        assert!(perception_sized(20, 320, 200) > 0.0);
     }
 
     #[test]
