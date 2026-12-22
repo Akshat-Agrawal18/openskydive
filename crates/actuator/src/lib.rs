@@ -1,11 +1,25 @@
-use open_skydive_guardrails::{Ctx, Decision, Guardrails};
-use open_skydive_ipc::{Action, Verb};
+#[cfg(windows)]
+use open_skydive_guardrails::UNKNOWN_APP;
+use open_skydive_guardrails::{Ctx, Decision, GuardVerdict, Guardrails};
+use open_skydive_ipc::{A11yNode, Action, Verb};
 use std::sync::Arc;
 
 /// Backends: CGEvent+AX (macOS), SendInput+UIA (Windows), uinput+AT-SPI2 (Linux).
 /// Callers MUST pass guardrails verdict Allow before dispatch.
 pub trait Actuator {
     fn dispatch(&mut self, a: &Action) -> Result<(), String>;
+    /// Adds what the input would actually reach right now to the guard
+    /// context. `Err` blocks the action (fail closed).
+    fn observe(&self, _a: &Action, _ctx: &mut Ctx) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// Folds a target element into the context: secure is sticky, labels add up.
+pub fn absorb(ctx: &mut Ctx, n: &A11yNode) {
+    ctx.target_secure |= n.secure;
+    let label = n.name.as_deref().unwrap_or(&n.role);
+    ctx.target_label = format!("{} {label}", ctx.target_label).trim().to_string();
 }
 #[derive(Default)]
 pub struct MockActuator {
@@ -56,34 +70,35 @@ impl<A: Actuator> GuardedActuator<A> {
         Self { inner, guard, ctx }
     }
     pub fn dispatch_confirmed(&mut self, a: &Action) -> Result<(), String> {
-        a.validate().map_err(|e| format!("invalid-action:{e}"))?;
-        let v = self.guard.check(a, &self.ctx);
+        let v = self.verdict(a)?;
         match v.decision {
-            Decision::Block => Err(format!(
-                "blocked:{}:{}",
-                v.rule.as_deref().unwrap_or("?"),
-                v.reason.as_deref().unwrap_or("")
-            )),
+            Decision::Block => Err(refusal("blocked", &v)),
             Decision::Allow | Decision::Confirm => self.inner.dispatch(a),
         }
     }
+    fn verdict(&self, a: &Action) -> Result<GuardVerdict, String> {
+        a.validate().map_err(|e| format!("invalid-action:{e}"))?;
+        let mut ctx = self.ctx.clone();
+        self.inner
+            .observe(a, &mut ctx)
+            .map_err(|e| format!("blocked:no-target-info:{e}"))?;
+        Ok(self.guard.check(a, &ctx))
+    }
+}
+fn refusal(kind: &str, v: &GuardVerdict) -> String {
+    format!(
+        "{kind}:{}:{}",
+        v.rule.as_deref().unwrap_or("?"),
+        v.reason.as_deref().unwrap_or("")
+    )
 }
 impl<A: Actuator> Actuator for GuardedActuator<A> {
     fn dispatch(&mut self, a: &Action) -> Result<(), String> {
-        a.validate().map_err(|e| format!("invalid-action:{e}"))?;
-        let v = self.guard.check(a, &self.ctx);
+        let v = self.verdict(a)?;
         match v.decision {
             Decision::Allow => self.inner.dispatch(a),
-            Decision::Confirm => Err(format!(
-                "confirm-required:{}:{}",
-                v.rule.as_deref().unwrap_or("?"),
-                v.reason.as_deref().unwrap_or("")
-            )),
-            Decision::Block => Err(format!(
-                "blocked:{}:{}",
-                v.rule.as_deref().unwrap_or("?"),
-                v.reason.as_deref().unwrap_or("")
-            )),
+            Decision::Confirm => Err(refusal("confirm-required", &v)),
+            Decision::Block => Err(refusal("blocked", &v)),
         }
     }
 }
@@ -170,9 +185,129 @@ impl WinSendInput {
     }
 }
 
+/// Esc+Esc and physical-pointer hard stop, fed by low-level input hooks.
+/// Injected (synthetic) events never count as the user.
+#[cfg(any(windows, test))]
+mod hard_stop {
+    use super::Guardrails;
+    use std::time::Instant;
+
+    pub fn key(g: &Guardrails, vk: u32, down: bool, injected: bool) {
+        if vk == 0x1B && down && !injected {
+            g.on_escape(Instant::now());
+        }
+    }
+
+    /// `anchor` is where synthetic input last left the pointer.
+    pub fn mouse(g: &Guardrails, anchor: &mut Option<(i32, i32)>, at: (i32, i32), injected: bool) {
+        if injected {
+            *anchor = Some(at);
+        } else if let Some((x, y)) = *anchor {
+            g.on_physical_input(f64::from(at.0 - x), f64::from(at.1 - y));
+        }
+    }
+}
+
+#[cfg(windows)]
+pub use win::arm_hard_stop;
+
 #[cfg(windows)]
 mod win {
     use super::*;
+    use std::sync::{Mutex, OnceLock};
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::{
+        CloseHandle, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM,
+    };
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CallNextHookEx, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId,
+        SetWindowsHookExW, WindowFromPoint, KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLMHF_INJECTED, MSG,
+        MSLLHOOKSTRUCT, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_SYSKEYDOWN,
+    };
+
+    static GUARD: OnceLock<Arc<Guardrails>> = OnceLock::new();
+    static ANCHOR: Mutex<Option<(i32, i32)>> = Mutex::new(None);
+
+    fn anchor() -> std::sync::MutexGuard<'static, Option<(i32, i32)>> {
+        ANCHOR.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    unsafe extern "system" fn key_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+        if code >= 0 {
+            // SAFETY: for WH_KEYBOARD_LL, lparam points at a KBDLLHOOKSTRUCT.
+            let k = &*(l.0 as *const KBDLLHOOKSTRUCT);
+            if let Some(g) = GUARD.get() {
+                let down = matches!(w.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+                hard_stop::key(g, k.vkCode, down, k.flags.0 & LLKHF_INJECTED.0 != 0);
+            }
+        }
+        CallNextHookEx(None, code, w, l)
+    }
+
+    unsafe extern "system" fn mouse_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+        if code >= 0 {
+            // SAFETY: for WH_MOUSE_LL, lparam points at a MSLLHOOKSTRUCT.
+            let m = &*(l.0 as *const MSLLHOOKSTRUCT);
+            if let Some(g) = GUARD.get() {
+                let injected = m.flags & LLMHF_INJECTED != 0;
+                hard_stop::mouse(g, &mut anchor(), (m.pt.x, m.pt.y), injected);
+            }
+        }
+        CallNextHookEx(None, code, w, l)
+    }
+
+    /// Call once before live dispatch. `Err` means there is no hard stop.
+    pub fn arm_hard_stop(guard: Arc<Guardrails>) -> Result<(), String> {
+        GUARD.set(guard).map_err(|_| "hard stop already armed")?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        // LL hooks are delivered through the installing thread's message loop.
+        std::thread::spawn(move || unsafe {
+            let hooked = SetWindowsHookExW(WH_KEYBOARD_LL, Some(key_hook), HINSTANCE::default(), 0)
+                .and_then(|_| {
+                    SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), HINSTANCE::default(), 0)
+                });
+            let ok = hooked.is_ok();
+            let _ = tx.send(hooked.map(|_| ()).map_err(|e| e.to_string()));
+            let mut msg = MSG::default();
+            while ok && GetMessageW(&mut msg, HWND::default(), 0, 0).0 > 0 {}
+        });
+        rx.recv().map_err(|e| e.to_string())?
+    }
+
+    fn cursor_pos() -> Result<(f64, f64), String> {
+        let mut p = POINT::default();
+        unsafe { GetCursorPos(&mut p) }.map_err(|e| format!("GetCursorPos failed: {e}"))?;
+        Ok((f64::from(p.x), f64::from(p.y)))
+    }
+
+    /// Executable name without extension of the process owning `hwnd`.
+    fn app_of(hwnd: HWND) -> Option<String> {
+        unsafe {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == 0 {
+                return None;
+            }
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+            let mut buf = [0u16; 1024];
+            let mut len = buf.len() as u32;
+            let named = QueryFullProcessImageNameW(
+                process,
+                PROCESS_NAME_WIN32,
+                PWSTR(buf.as_mut_ptr()),
+                &mut len,
+            );
+            let _ = CloseHandle(process);
+            named.ok()?;
+            let path = String::from_utf16_lossy(&buf[..len as usize]);
+            let stem = std::path::Path::new(&path).file_stem()?;
+            Some(stem.to_string_lossy().into_owned())
+        }
+    }
     use windows::Win32::Foundation::GetLastError;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
@@ -248,14 +383,79 @@ mod win {
         }
         Ok(())
     }
+    /// Button events ignore dx/dy without MOVE, so move to the start first.
+    fn drag_inputs(from: (i32, i32), to: (i32, i32)) -> [INPUT; 4] {
+        let go = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE;
+        [
+            mouse(from.0, from.1, go, 0),
+            mouse(
+                from.0,
+                from.1,
+                MOUSEEVENTF_LEFTDOWN | MOUSEEVENTF_ABSOLUTE,
+                0,
+            ),
+            mouse(to.0, to.1, go, 0),
+            mouse(to.0, to.1, MOUSEEVENTF_LEFTUP | MOUSEEVENTF_ABSOLUTE, 0),
+        ]
+    }
+    /// The wheel acts at the cursor: move to the requested point first.
+    fn scroll_inputs(at: Option<(i32, i32)>, delta: i32) -> Vec<INPUT> {
+        let mut inputs = Vec::with_capacity(2);
+        if let Some((x, y)) = at {
+            inputs.push(mouse(x, y, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, 0));
+        }
+        inputs.push(mouse(0, 0, MOUSEEVENTF_WHEEL, delta as u32));
+        inputs
+    }
     fn need(v: Option<f64>, label: &str) -> Result<f64, String> {
         v.ok_or_else(|| format!("missing {label}"))
     }
 
     impl Actuator for WinSendInput {
+        fn observe(&self, a: &Action, ctx: &mut Ctx) -> Result<(), String> {
+            let uia = open_skydive_a11y::WinUiaProvider::new();
+            // Where the input lands: screen points, or `None` for the focus.
+            let targets = match a.verb {
+                Verb::Click | Verb::Move | Verb::Scroll => {
+                    vec![Some(a.x.zip(a.y).map_or_else(cursor_pos, Ok)?)]
+                }
+                Verb::Drag => vec![a.x.zip(a.y), a.x2.zip(a.y2)],
+                Verb::Type | Verb::Press | Verb::Hotkey | Verb::Paste => vec![None],
+                _ => return Ok(()),
+            };
+            let mut apps = Vec::new();
+            for at in targets {
+                let (node, urls) = uia.probe(at)?;
+                absorb(ctx, &node);
+                ctx.url = format!("{} {urls}", ctx.url).trim().to_string();
+                let hwnd = match at {
+                    Some((x, y)) => unsafe {
+                        WindowFromPoint(POINT {
+                            x: x as i32,
+                            y: y as i32,
+                        })
+                    },
+                    None => unsafe { GetForegroundWindow() },
+                };
+                apps.push(app_of(hwnd));
+            }
+            apps.dedup();
+            // A drag across two apps has no single answer: treat as unknown.
+            ctx.app = match apps.as_slice() {
+                [Some(app)] => app.clone(),
+                _ => UNKNOWN_APP.to_string(),
+            };
+            Ok(())
+        }
+
         fn dispatch(&mut self, a: &Action) -> Result<(), String> {
             // Invariant: ALL validation happens before any SendInput call (except Type,
             // which pre-scans all chars before sending anything).
+            if GUARD.get().is_some() {
+                // The pointer hard stop measures from the first dispatch on.
+                let at = cursor_pos()?;
+                anchor().get_or_insert((at.0 as i32, at.1 as i32));
+            }
             match a.verb {
                 Verb::Wait => {
                     let ms = a.ms.unwrap_or(0).min(5000);
@@ -295,12 +495,7 @@ mod win {
                     let (sw, sh) = screen_size();
                     let (nx, ny) = (norm(x, sw), norm(y, sh));
                     let (nx2, ny2) = (norm(x2, sw), norm(y2, sh));
-                    let inputs = vec![
-                        mouse(nx, ny, MOUSEEVENTF_LEFTDOWN | MOUSEEVENTF_ABSOLUTE, 0),
-                        mouse(nx2, ny2, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, 0),
-                        mouse(nx2, ny2, MOUSEEVENTF_LEFTUP | MOUSEEVENTF_ABSOLUTE, 0),
-                    ];
-                    send(&inputs)
+                    send(&drag_inputs((nx, ny), (nx2, ny2)))
                 }
                 Verb::Scroll => {
                     let d = a.ms.unwrap_or(120).min(1200) as i32;
@@ -309,11 +504,8 @@ mod win {
                         _ => d,
                     };
                     let (sw, sh) = screen_size();
-                    let (nx, ny) = match (a.x, a.y) {
-                        (Some(x), Some(y)) => (norm(x, sw), norm(y, sh)),
-                        _ => (0, 0),
-                    };
-                    send(&[mouse(nx, ny, MOUSEEVENTF_WHEEL, delta as u32)])
+                    let at = a.x.zip(a.y).map(|(x, y)| (norm(x, sw), norm(y, sh)));
+                    send(&scroll_inputs(at, delta))
                 }
                 Verb::Type => {
                     let text = a
@@ -324,6 +516,9 @@ mod win {
                         return Err("type: astral-plane char unsupported".into());
                     }
                     for ch in text.chars() {
+                        if GUARD.get().is_some_and(|g| g.is_aborted()) {
+                            return Err("type: stopped by hard-stop".into());
+                        }
                         let scan = ch as u16;
                         let inputs = vec![
                             key(0, scan, KEYEVENTF_UNICODE),
@@ -360,6 +555,22 @@ mod win {
                 }
                 v => Err(format!("unsupported verb in actuator: {:?}", v)),
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod input_tests {
+        use super::*;
+        #[test]
+        fn drag_and_scroll_move_before_acting() {
+            let flags = |i: &INPUT| unsafe { i.Anonymous.mi.dwFlags };
+            let d = drag_inputs((1, 2), (3, 4));
+            assert_eq!(flags(&d[0]), MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE);
+            assert_eq!(flags(&d[1]), MOUSEEVENTF_LEFTDOWN | MOUSEEVENTF_ABSOLUTE);
+            let s = scroll_inputs(Some((5, 6)), -120);
+            assert_eq!(flags(&s[0]), MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE);
+            assert_eq!(flags(&s[1]), MOUSEEVENTF_WHEEL);
+            assert_eq!(scroll_inputs(None, 120).len(), 1);
         }
     }
 }
@@ -415,6 +626,48 @@ mod t {
         let e = g4.dispatch_confirmed(&Action::click(1.0, 2.0)).unwrap_err();
         assert!(e.starts_with("blocked:secure-field"), "{e}");
         assert!(g4.inner.log.is_empty());
+    }
+    #[test]
+    fn hard_stop_ignores_synthetic_input() {
+        let g = Guardrails::default();
+        let mut anchor = None;
+        hard_stop::mouse(&g, &mut anchor, (900, 900), false); // nothing sent yet
+        hard_stop::mouse(&g, &mut anchor, (10, 10), true);
+        hard_stop::mouse(&g, &mut anchor, (14, 10), false);
+        for _ in 0..2 {
+            hard_stop::key(&g, 0x1B, true, true);
+        }
+        hard_stop::key(&g, 0x1B, true, false);
+        hard_stop::key(&g, 0x1B, false, false);
+        assert!(!g.is_aborted());
+        hard_stop::key(&g, 0x1B, true, false);
+        assert!(g.is_aborted());
+        g.reset();
+        hard_stop::mouse(&g, &mut anchor, (40, 10), false);
+        assert!(g.is_aborted());
+    }
+    #[test]
+    fn observed_target_reaches_the_guard() {
+        struct Seeing(Result<bool, ()>);
+        impl Actuator for Seeing {
+            fn dispatch(&mut self, _a: &Action) -> Result<(), String> {
+                panic!("must not dispatch");
+            }
+            fn observe(&self, _a: &Action, ctx: &mut Ctx) -> Result<(), String> {
+                ctx.target_secure |= self.0.map_err(|()| "uia down")?;
+                Ok(())
+            }
+        }
+        for (seen, rule) in [(Ok(true), "secure-field"), (Err(()), "no-target-info")] {
+            let mut g = GuardedActuator::new(Seeing(seen), Default::default(), ctx("ok", false));
+            for r in [
+                g.dispatch(&Action::click(1.0, 2.0)),
+                g.dispatch_confirmed(&Action::click(1.0, 2.0)),
+            ] {
+                let e = r.unwrap_err();
+                assert!(e.starts_with(&format!("blocked:{rule}")), "{e}");
+            }
+        }
     }
     #[test]
     fn guarded_rejects_invalid_actions() {

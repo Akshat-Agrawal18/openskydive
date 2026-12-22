@@ -1,4 +1,4 @@
-use open_skydive_actuator::{Actuator, DryRunActuator, GuardedActuator};
+use open_skydive_actuator::{absorb, Actuator, DryRunActuator, GuardedActuator};
 use open_skydive_guardrails::{Ctx, Guardrails, Policy};
 use open_skydive_ipc::{A11yNode, Action, ActionEnvelope, ActionResponse, GuardVerdict, Verb};
 #[cfg(windows)]
@@ -7,12 +7,13 @@ use open_skydive_overlay::{HeadlessOverlay, Overlay, OverlayEvent};
 use open_skydive_store::{RunRecord, Store, Task};
 use serde::Deserialize;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 #[cfg(windows)]
 use open_skydive_a11y::WinUiaProvider;
 #[cfg(windows)]
-use open_skydive_actuator::WinSendInput;
+use open_skydive_actuator::{arm_hard_stop, WinSendInput};
 use open_skydive_capture::{frame_to_bmp, platform_capture};
 #[cfg(windows)]
 use open_skydive_capture::{CpuDiff, ScreenCapture, WinGdiCapture};
@@ -37,6 +38,7 @@ const PROVIDER_VARS: &[&str] = &[
 ];
 
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TomlPolicy {
     #[serde(default)]
     deny_domains: Vec<String>,
@@ -72,7 +74,7 @@ commands:\n\
   history [--notes PATH] [--limit N]\n                           print recorded runs newest-first from the store db (default limit 20)\n  help                     show this help\n\
 flags:\n\
   --live                   dispatch real input instead of dry-run (windows only)\n\
-  --addr ADDR              serve listen address (default: 127.0.0.1:4319)\n\
+  --addr ADDR              serve listen address, loopback only (default: 127.0.0.1:4319)\n\
   --shot PATH              screenshot BMP output path (default: ./open-skydive-shot.bmp on Screenshot actions)\n\
   --task TEXT              task text for the brain (omit for demo fixture actions)\n\
   --config PATH            guardrails.toml path (default: ./guardrails.toml if present)\n\
@@ -84,25 +86,17 @@ env vars (names only, values never printed):\n\
 }
 
 fn load_policy(explicit: Option<&str>) -> Result<(Policy, String), String> {
-    let (path, is_explicit) = match explicit {
-        Some(p) => (p.to_string(), true),
-        None => ("guardrails.toml".to_string(), false),
-    };
-    if !is_explicit && !Path::new(&path).exists() {
-        return Ok((Policy::default(), "<default>".to_string()));
-    }
-    let text = std::fs::read_to_string(&path).map_err(|e| format!("cannot read {path}: {e}"))?;
-    match toml::from_str::<TomlPolicy>(&text) {
-        Ok(t) => Ok((Policy::from(t), path)),
-        Err(e) => {
-            if is_explicit {
-                Err(format!("cannot parse {path}: {e}"))
-            } else {
-                eprintln!("warning: cannot parse {path}: {e}; using default policy");
-                Ok((Policy::default(), "<default>".to_string()))
-            }
+    let path = match explicit {
+        Some(p) => p,
+        None if !Path::new("guardrails.toml").exists() => {
+            return Ok((Policy::default(), "<default>".to_string()))
         }
-    }
+        None => "guardrails.toml",
+    };
+    let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+    let policy: TomlPolicy =
+        toml::from_str(&text).map_err(|e| format!("cannot parse {path}: {e}"))?;
+    Ok((policy.into(), path.to_string()))
 }
 
 fn summarize_vars<F: Fn(&str) -> Option<String>>(get: F) -> Vec<String> {
@@ -122,38 +116,38 @@ fn provider_summary() -> Vec<String> {
 fn ctx_for(action: &Action, nodes: &[A11yNode]) -> Ctx {
     let mut flat: Vec<&A11yNode> = Vec::new();
     open_skydive_a11y::flatten(nodes, &mut flat);
-    if let Some(id) = &action.target_id {
-        if let Some(n) = flat.iter().find(|n| &n.id == id) {
-            return Ctx {
-                target_label: n.name.clone().unwrap_or_else(|| n.role.clone()),
-                target_secure: n.secure,
-                app: String::new(),
-                ..Default::default()
-            };
-        }
-    }
-    if let (Some(x), Some(y)) = (action.x, action.y) {
-        let hit = flat
-            .iter()
+    // target_id is caller-supplied, so it only adds to what the coordinates
+    // hit; it never replaces it.
+    let by_id = action
+        .target_id
+        .as_ref()
+        .and_then(|id| flat.iter().copied().find(|n| &n.id == id));
+    let smallest_at = |(x, y): (f64, f64)| {
+        flat.iter()
+            .copied()
             .filter(|n| {
                 x >= n.rect.x && x < n.rect.x + n.rect.w && y >= n.rect.y && y < n.rect.y + n.rect.h
             })
-            .min_by(|a, b| {
-                a.rect
-                    .area()
-                    .partial_cmp(&b.rect.area())
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-        if let Some(n) = hit {
-            return Ctx {
-                target_label: n.name.clone().unwrap_or_else(|| n.role.clone()),
-                target_secure: n.secure,
-                app: String::new(),
-                ..Default::default()
-            };
+            .min_by(|a, b| a.rect.area().total_cmp(&b.rect.area()))
+    };
+    let mut hits: Vec<&A11yNode> = Vec::new();
+    for n in [
+        by_id,
+        action.x.zip(action.y).and_then(smallest_at),
+        action.x2.zip(action.y2).and_then(smallest_at),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !hits.iter().any(|h| std::ptr::eq(*h, n)) {
+            hits.push(n);
         }
     }
-    Ctx::default()
+    let mut ctx = Ctx::default();
+    for n in hits {
+        absorb(&mut ctx, n);
+    }
+    ctx
 }
 
 fn print_provider_summary() {
@@ -780,6 +774,13 @@ fn run_cmd(args: &[String]) -> i32 {
 
     // [guard]
     let guard = Arc::new(Guardrails::new(policy));
+    #[cfg(windows)]
+    if live {
+        if let Err(e) = arm_hard_stop(guard.clone()) {
+            eprintln!("[guard] hard stop unavailable: {e}");
+            return 1;
+        }
+    }
     let mode = if live { "live" } else { "dry-run" };
     macro_rules! dispatch_all {
         ($inner:expr, $acts:expr, $nodes:expr, $tag:expr, $prefetch:expr) => {{
@@ -1185,57 +1186,29 @@ fn read_capped_line<R: std::io::BufRead>(r: &mut R, cap: usize) -> LineRead {
     }
 }
 
-fn handle_conn<A: Actuator>(
-    stream: std::net::TcpStream,
-    guarded: &mut GuardedActuator<A>,
-    ctx: &Ctx,
-) {
-    use std::io::{BufReader, Write};
-    let _ = stream.set_read_timeout(Some(SERVE_IO_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(SERVE_IO_TIMEOUT));
-    let mut reader = match stream.try_clone() {
-        Ok(s) => BufReader::new(s),
-        Err(_) => return,
-    };
-    let mut writer = stream;
-    loop {
-        match read_capped_line(&mut reader, SERVE_MAX_LINE_BYTES) {
-            LineRead::Eof => break,
-            LineRead::TooLarge => {
-                let resp = response_json(&ActionResponse::blocked(
-                    "line-too-large",
-                    "line exceeds 1048576 bytes",
-                ));
-                let _ = writeln!(writer, "{resp}");
-                let _ = writer.flush();
-                break;
-            }
-            LineRead::Line(line) => {
-                let t = line.trim();
-                if t.is_empty() {
-                    continue;
-                }
-                let resp = handle_line(t, guarded, ctx);
-                if writeln!(writer, "{resp}").is_err() || writer.flush().is_err() {
-                    break;
-                }
-            }
-        }
-    }
-}
-
-fn serve_loop<A: Actuator>(
+fn serve_loop<A: Actuator + Send>(
     listener: std::net::TcpListener,
     guarded: &mut GuardedActuator<A>,
     ctx: &Ctx,
 ) -> i32 {
-    for stream in listener.incoming() {
-        match stream {
-            Ok(s) => handle_conn(s, guarded, ctx),
-            Err(e) => eprintln!("[serve] accept error: {e}"),
-        }
+    let incoming = listener.incoming().map(|stream| {
+        stream.inspect(|s| {
+            let _ = s.set_read_timeout(Some(SERVE_IO_TIMEOUT));
+            let _ = s.set_write_timeout(Some(SERVE_IO_TIMEOUT));
+        })
+    });
+    serve_streams(incoming, guarded, ctx)
+}
+
+/// TCP has no authentication, so only loopback may be served.
+fn bind_loopback(addr: &str) -> Result<std::net::TcpListener, String> {
+    use std::net::ToSocketAddrs;
+    // Checked before binding, so the port is never exposed.
+    let addrs: Vec<_> = addr.to_socket_addrs().map_err(|e| e.to_string())?.collect();
+    if !addrs.iter().all(|a| a.ip().is_loopback()) {
+        return Err(format!("{addr} is not loopback (serve has no auth)"));
     }
-    0
+    std::net::TcpListener::bind(&addrs[..]).map_err(|e| e.to_string())
 }
 
 /// Local-socket transports behind `serve --unix`: AF_UNIX on Unix,
@@ -1255,17 +1228,55 @@ impl DupStream for std::os::unix::net::UnixStream {
         self.try_clone()
     }
 }
+impl DupStream for std::net::TcpStream {
+    fn dup_stream(&self) -> std::io::Result<Self> {
+        self.try_clone()
+    }
+}
 impl DupStream for std::fs::File {
     fn dup_stream(&self) -> std::io::Result<Self> {
         self.try_clone()
     }
 }
 
-fn handle_conn_stream<A: Actuator, S: DupStream>(
-    stream: S,
+fn is_http_request_line(line: &str) -> bool {
+    line.ends_with(" HTTP/1.1") || line.ends_with(" HTTP/1.0")
+}
+
+/// Clients are read concurrently; the lock serializes dispatch.
+type Dispatcher<'a, A> = Mutex<&'a mut GuardedActuator<A>>;
+const SERVE_MAX_CLIENTS: usize = 64;
+
+fn serve_streams<A: Actuator + Send, S: DupStream + Send>(
+    incoming: impl Iterator<Item = std::io::Result<S>>,
     guarded: &mut GuardedActuator<A>,
     ctx: &Ctx,
-) {
+) -> i32 {
+    let shared = Mutex::new(guarded);
+    let active = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for stream in incoming {
+            match stream {
+                // Over the cap the stream is dropped, i.e. closed.
+                Ok(_) if active.load(Ordering::SeqCst) >= SERVE_MAX_CLIENTS => {
+                    eprintln!("[serve] too many clients; connection dropped")
+                }
+                Ok(s) => {
+                    active.fetch_add(1, Ordering::SeqCst);
+                    let (shared, active) = (&shared, &active);
+                    scope.spawn(move || {
+                        handle_conn_stream(s, shared, ctx);
+                        active.fetch_sub(1, Ordering::SeqCst);
+                    });
+                }
+                Err(e) => eprintln!("[serve] accept error: {e}"),
+            }
+        }
+    });
+    0
+}
+
+fn handle_conn_stream<A: Actuator, S: DupStream>(stream: S, guarded: &Dispatcher<A>, ctx: &Ctx) {
     use std::io::BufReader;
     let mut reader = match stream.dup_stream() {
         Ok(s) => BufReader::new(s),
@@ -1289,7 +1300,16 @@ fn handle_conn_stream<A: Actuator, S: DupStream>(
                 if t.is_empty() {
                     continue;
                 }
-                let resp = handle_line(t, guarded, ctx);
+                // A web page can POST to localhost: drop HTTP before its
+                // body is read as actions.
+                if is_http_request_line(t) {
+                    break;
+                }
+                let resp = handle_line(
+                    t,
+                    &mut guarded.lock().unwrap_or_else(|p| p.into_inner()),
+                    ctx,
+                );
                 if writeln!(writer, "{resp}").is_err() || writer.flush().is_err() {
                     break;
                 }
@@ -1299,22 +1319,27 @@ fn handle_conn_stream<A: Actuator, S: DupStream>(
 }
 
 #[cfg(unix)]
-fn serve_loop_unix<A: Actuator>(
+fn serve_loop_unix<A: Actuator + Send>(
     listener: UnixListener,
     guarded: &mut GuardedActuator<A>,
     ctx: &Ctx,
 ) -> i32 {
-    for stream in listener.incoming() {
-        match stream {
-            Ok(s) => {
-                let _ = s.set_read_timeout(Some(SERVE_IO_TIMEOUT));
-                let _ = s.set_write_timeout(Some(SERVE_IO_TIMEOUT));
-                handle_conn_stream(s, guarded, ctx)
-            }
-            Err(e) => eprintln!("[serve] accept error: {e}"),
-        }
+    let incoming = listener.incoming().map(|stream| {
+        stream.inspect(|s| {
+            let _ = s.set_read_timeout(Some(SERVE_IO_TIMEOUT));
+            let _ = s.set_write_timeout(Some(SERVE_IO_TIMEOUT));
+        })
+    });
+    serve_streams(incoming, guarded, ctx)
+}
+
+/// A stale socket makes bind fail; anything else at the path is not ours.
+#[cfg(unix)]
+fn remove_stale_socket(path: &str) {
+    use std::os::unix::fs::FileTypeExt;
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_socket()) {
+        let _ = std::fs::remove_file(path);
     }
-    0
 }
 
 /// Windows pipe name: full `\\.\pipe\...` passes through, bare label is
@@ -1329,25 +1354,31 @@ fn pipe_full_name(label: &str) -> String {
 }
 
 #[cfg(windows)]
-fn serve_loop_pipe<A: Actuator>(label: &str, guarded: &mut GuardedActuator<A>, ctx: &Ctx) -> i32 {
+fn serve_loop_pipe<A: Actuator + Send>(
+    label: &str,
+    guarded: &mut GuardedActuator<A>,
+    ctx: &Ctx,
+) -> i32 {
     use std::os::windows::io::FromRawHandle;
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::GetLastError;
     use windows::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
     use windows::Win32::System::Pipes::{
-        ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_WAIT,
+        ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
+        PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
     };
     let full = pipe_full_name(label);
     let wide: Vec<u16> = full.encode_utf16().chain(std::iter::once(0)).collect();
-    loop {
-        // One instance at a time (sequential accept, like the TCP loop);
-        // the File owns the handle and closing it ends the instance.
+    let mut failed = false;
+    let accept = std::iter::from_fn(|| {
+        // One instance per client; the File owns the handle and closing it
+        // ends the instance.
         let handle = unsafe {
             CreateNamedPipeW(
                 PCWSTR(wide.as_ptr()),
                 PIPE_ACCESS_DUPLEX,
-                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-                1,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                PIPE_UNLIMITED_INSTANCES,
                 65536,
                 65536,
                 0,
@@ -1358,7 +1389,8 @@ fn serve_loop_pipe<A: Actuator>(label: &str, guarded: &mut GuardedActuator<A>, c
             eprintln!("[serve] CreateNamedPipeW {full} failed err={:?}", unsafe {
                 GetLastError()
             });
-            return 1;
+            failed = true;
+            return None;
         }
         match unsafe { ConnectNamedPipe(handle, None) } {
             Ok(()) => {}
@@ -1369,13 +1401,16 @@ fn serve_loop_pipe<A: Actuator>(label: &str, guarded: &mut GuardedActuator<A>, c
                         GetLastError()
                     });
                     let _f = unsafe { std::fs::File::from_raw_handle(handle.0 as _) };
-                    return 1;
+                    failed = true;
+                    return None;
                 }
             }
         }
         let file = unsafe { std::fs::File::from_raw_handle(handle.0 as _) };
-        handle_conn_stream(file, guarded, ctx);
-    }
+        Some(Ok(file))
+    });
+    serve_streams(accept, guarded, ctx);
+    i32::from(failed)
 }
 
 fn serve_cmd(args: &[String]) -> i32 {
@@ -1390,8 +1425,15 @@ fn serve_cmd(args: &[String]) -> i32 {
             return 1;
         }
     };
+    let guard = Arc::new(Guardrails::new(policy));
+    #[cfg(windows)]
+    if opts.live {
+        if let Err(e) = arm_hard_stop(guard.clone()) {
+            eprintln!("[guard] hard stop unavailable: {e}");
+            return 1;
+        }
+    }
     if let Some(unix_path) = &opts.unix {
-        let guard = Arc::new(Guardrails::new(policy));
         let ctx = Ctx::default();
         #[cfg(windows)]
         {
@@ -1413,8 +1455,7 @@ fn serve_cmd(args: &[String]) -> i32 {
                 eprintln!("[serve] --live unsupported on this platform");
                 return 1;
             }
-            // AF_UNIX bind fails if a stale socket file exists: remove first.
-            let _ = std::fs::remove_file(unix_path);
+            remove_stale_socket(unix_path);
             let listener = match UnixListener::bind(unix_path) {
                 Ok(l) => l,
                 Err(e) => {
@@ -1436,7 +1477,7 @@ fn serve_cmd(args: &[String]) -> i32 {
             return 1;
         }
     }
-    let listener = match std::net::TcpListener::bind(&opts.addr) {
+    let listener = match bind_loopback(&opts.addr) {
         Ok(l) => l,
         Err(e) => {
             eprintln!("[serve] bind {} failed: {e}", opts.addr);
@@ -1451,7 +1492,6 @@ fn serve_cmd(args: &[String]) -> i32 {
             .unwrap_or_else(|_| opts.addr.clone()),
         opts.live
     );
-    let guard = Arc::new(Guardrails::new(policy));
     let ctx = Ctx::default();
     if opts.live {
         #[cfg(windows)]
@@ -1540,6 +1580,18 @@ mod tests {
     }
 
     #[test]
+    fn load_policy_rejects_misspelled_keys() {
+        let path = std::env::temp_dir().join(format!(
+            "open-skydive-typo-guardrails-{}.toml",
+            std::process::id()
+        ));
+        std::fs::write(&path, "deny_app = [\"KeePass\"]\n").unwrap();
+        let loaded = load_policy(Some(path.to_str().unwrap()));
+        let _ = std::fs::remove_file(&path);
+        assert!(loaded.unwrap_err().contains("deny_app"));
+    }
+
+    #[test]
     fn ctx_for_target_id_hit() {
         let child = node(
             "child",
@@ -1602,6 +1654,28 @@ mod tests {
         let ctx = ctx_for(&Action::click(15.0, 15.0), &[root]);
         assert_eq!(ctx.target_label, "Child");
         assert!(!ctx.target_secure);
+    }
+
+    #[test]
+    fn ctx_for_target_id_cannot_hide_coordinates() {
+        let at = |x| Rect {
+            x,
+            y: 0.0,
+            w: 10.0,
+            h: 10.0,
+        };
+        let nodes = [
+            node("ok", "Help", at(0.0), false, Vec::new()),
+            node("pw", "Password", at(100.0), true, Vec::new()),
+        ];
+        let mut a = Action::click(105.0, 5.0);
+        a.target_id = Some("ok".into());
+        assert!(ctx_for(&a, &nodes).target_secure);
+        // drag destination counts too
+        let mut d = Action::click(5.0, 5.0);
+        d.verb = Verb::Drag;
+        (d.x2, d.y2) = (Some(105.0), Some(5.0));
+        assert!(ctx_for(&d, &nodes).target_secure);
     }
 
     #[test]
@@ -1841,6 +1915,64 @@ mod tests {
         ));
         assert!(r2.dispatched);
         assert_eq!(g.inner.log.len(), 1);
+    }
+
+    #[test]
+    fn serve_drops_http_before_the_body() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client
+            .write_all(b"POST / HTTP/1.1\r\nHost: x\r\n\r\n{\"verb\":\"click\",\"x\":1,\"y\":2}\n")
+            .unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut g = guarded_dry(Ctx::default());
+        handle_conn_stream(
+            listener.accept().unwrap().0,
+            &Mutex::new(&mut g),
+            &Ctx::default(),
+        );
+        assert!(g.inner.log.is_empty());
+        let mut reply = String::new();
+        let _ = client.read_to_string(&mut reply);
+        assert!(reply.is_empty(), "{reply}");
+    }
+
+    #[test]
+    fn serve_idle_client_does_not_stall_others() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = bind_loopback("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let idle = std::net::TcpStream::connect(addr).unwrap();
+        let mut busy = std::net::TcpStream::connect(addr).unwrap();
+        let server = std::thread::spawn(move || {
+            let mut g = guarded_dry(Ctx::default());
+            serve_streams(listener.incoming().take(2), &mut g, &Ctx::default());
+        });
+        busy.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        busy.write_all(b"{\"verb\":\"click\",\"x\":1,\"y\":2}\n")
+            .unwrap();
+        let mut reply = String::new();
+        BufReader::new(&busy).read_line(&mut reply).unwrap();
+        assert!(parse_resp(&reply).dispatched);
+        drop((idle, busy));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn serve_refuses_non_loopback() {
+        assert!(bind_loopback("0.0.0.0:0").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stale_socket_removal_spares_files() {
+        let path = std::env::temp_dir().join(format!("osd-not-a-socket-{}", std::process::id()));
+        std::fs::write(&path, "keep").unwrap();
+        remove_stale_socket(path.to_str().unwrap());
+        assert!(path.exists());
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

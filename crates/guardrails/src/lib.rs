@@ -13,6 +13,9 @@ pub struct Policy {
     pub deny_apps: Vec<String>,
     pub allow_apps: Vec<String>,
 }
+/// `Ctx::app` when a live path could not tell which app receives the input.
+pub const UNKNOWN_APP: &str = "<unknown>";
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Ctx {
     pub app: String,
@@ -93,12 +96,15 @@ impl Guardrails {
         if ctx.target_secure {
             return GuardVerdict::block("secure-field", "password/secure field");
         }
-        let allowlisted = !self.policy.allow_apps.is_empty()
-            && self
-                .policy
-                .allow_apps
-                .iter()
-                .any(|app| ctx.app.eq_ignore_ascii_case(app));
+        if ctx.app == UNKNOWN_APP && !self.policy.deny_apps.is_empty() {
+            return GuardVerdict::block("unknown-app", "cannot identify target app");
+        }
+        // Policy entries may be written with or without ".exe".
+        let is_app = |name: &String| {
+            ctx.app
+                .eq_ignore_ascii_case(name.to_ascii_lowercase().trim_end_matches(".exe"))
+        };
+        let allowlisted = self.policy.allow_apps.iter().any(is_app);
         let hay = format!(
             "{} {} {} {}",
             a.text.as_deref().unwrap_or(""),
@@ -108,12 +114,7 @@ impl Guardrails {
         )
         .to_lowercase();
         if !allowlisted {
-            if self
-                .policy
-                .deny_apps
-                .iter()
-                .any(|d| ctx.app.eq_ignore_ascii_case(d))
-            {
+            if self.policy.deny_apps.iter().any(is_app) {
                 return GuardVerdict::block("deny-app", &ctx.app);
             }
             if self
@@ -181,7 +182,7 @@ fn is_destructive(collapsed: &str) -> bool {
     // `r` and `f` across the following tokens until a shell separator.
     let tokens: Vec<&str> = collapsed.split(' ').filter(|t| !t.is_empty()).collect();
     for (i, tok) in tokens.iter().enumerate() {
-        if *tok != "rm" {
+        if tok.rsplit('/').next() != Some("rm") {
             continue;
         }
         let mut has_r = false;
@@ -407,6 +408,7 @@ mod t {
             "Remove-Item -Recurse C:\\x",
             ":(){ :|:& };:",
             "rm -f -r /",
+            "/bin/rm -v -rf /tmp/x",
         ] {
             assert_eq!(
                 g.check(&typed(Verb::Type, text), &ctx("")).decision,
@@ -442,6 +444,24 @@ mod t {
             g.check(&Action::click(0., 0.), &c).decision,
             Decision::Block
         );
+    }
+
+    #[test]
+    fn unknown_app_blocks_only_with_deny_apps() {
+        let mut c = ctx("ok");
+        c.app = UNKNOWN_APP.into();
+        let click = Action::click(0., 0.);
+        assert_eq!(
+            Guardrails::default().check(&click, &c).decision,
+            Decision::Allow
+        );
+        let g = Guardrails::new(Policy {
+            deny_apps: vec!["KeePass.exe".into()],
+            ..Default::default()
+        });
+        assert_eq!(g.check(&click, &c).rule.as_deref(), Some("unknown-app"));
+        c.app = "keepass".into();
+        assert_eq!(g.check(&click, &c).rule.as_deref(), Some("deny-app"));
     }
 
     #[test]
