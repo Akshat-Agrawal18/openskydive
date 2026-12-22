@@ -5,9 +5,9 @@
 #
 # Safety notes:
 # - The allowlist (`allow_apps`) NEVER overrides secure-field blocks,
-#   destructive-action blocks (e.g. `rm -rf`, `drop table`), denylist hits,
-#   or an active hard-stop (Esc+Esc / physical override). Allowlist entries
-#   only affect ordinary app gating, never Tier-1 safety rules.
+#   destructive-action blocks (e.g. `rm -rf`, `drop table`), or an active
+#   hard-stop (Esc+Esc / physical override). It DOES override denylists: a
+#   listed app skips `deny_apps`, `deny_domains` and confirm prompts.
 # - NEVER put secrets in this file: no API keys, tokens, passwords, or
 #   credentials of any kind. Secrets belong in environment variables only.
 #   Policy contents (domain/app names) are not secret, but key material is.
@@ -23,8 +23,7 @@ deny_domains = []
 # deny_apps = ["KeePass", "SomeBankApp"]
 deny_apps = []
 
-# Apps allowed to proceed past ordinary Tier-2 confirm prompts for
-# non-sensitive actions. Does NOT override secure fields, destructive
-# intents, denylists, or hard-stop. Example:
+# Apps that skip ordinary Tier-2 confirm prompts and the denylists above.
+# Does NOT override secure fields, destructive intents, or hard-stop. Example:
 # allow_apps = ["MyEditor"]
 allow_apps = []

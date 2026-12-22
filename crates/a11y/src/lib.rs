@@ -58,6 +58,12 @@ impl WinUiaProvider {
     pub fn snapshot_result(&self) -> Result<Vec<A11yNode>, String> {
         win::snapshot_result()
     }
+
+    /// The single element at a screen point, or the focused one (`None`),
+    /// plus the URL(s) of any web document containing it.
+    pub fn probe(&self, at: Option<(f64, f64)>) -> Result<(A11yNode, String), String> {
+        win::probe(at)
+    }
 }
 
 #[cfg(not(windows))]
@@ -82,20 +88,30 @@ impl A11yProvider for WinUiaProvider {
     }
 }
 
+/// Document values are URLs in browsers but full text in editors.
+#[cfg(any(windows, test))]
+fn is_url(v: &str) -> bool {
+    ["http://", "https://", "file://", "ftp://"]
+        .iter()
+        .any(|p| v.starts_with(p))
+        && !v.contains(char::is_whitespace)
+}
+
 #[cfg(windows)]
 mod win {
     use super::*;
     use open_skydive_ipc::Rect;
     use std::cell::Cell;
     use windows::core::Interface;
+    use windows::Win32::Foundation::POINT;
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
     };
     use windows::Win32::UI::Accessibility::{
         CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTreeWalker,
-        IUIAutomationValuePattern, UIA_ExpandCollapsePatternId, UIA_InvokePatternId,
-        UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId, UIA_CONTROLTYPE_ID,
-        UIA_PATTERN_ID,
+        IUIAutomationValuePattern, UIA_DocumentControlTypeId, UIA_ExpandCollapsePatternId,
+        UIA_InvokePatternId, UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
+        UIA_CONTROLTYPE_ID, UIA_PATTERN_ID,
     };
 
     fn role_for(ct: UIA_CONTROLTYPE_ID) -> String {
@@ -149,30 +165,71 @@ mod win {
     const MAX_DEPTH: usize = 12;
     const MAX_NODES: usize = 2000;
 
-    pub fn snapshot_result() -> Result<Vec<A11yNode>, String> {
+    fn client() -> Result<(IUIAutomation, IUIAutomationTreeWalker), String> {
         unsafe {
-            // RPC_E_CHANGED_MODE = 0x80010106: another apartment mode already init'd; fine to proceed.
+            // RPC_E_CHANGED_MODE: another apartment mode already init'd; fine to proceed.
             let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
             if hr.is_err() && hr.0 as u32 != 0x8001_0106 {
-                // S_OK(0)/S_FALSE(1) are success; HRESULT success check via is_ok.
-                // If Err and not changed-mode, surface it.
-                if !hr.is_ok() && hr.0 as u32 != 0x8001_0106 {
-                    return Err(format!("CoInitializeEx failed: {hr:?}"));
-                }
+                return Err(format!("CoInitializeEx failed: {hr:?}"));
             }
             let auto: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
                 .map_err(|e| format!("CoCreateInstance(CUIAutomation) failed: {e}"))?;
-            let root = auto
-                .GetRootElement()
-                .map_err(|e| format!("GetRootElement failed: {e}"))?;
             let walker = auto
                 .RawViewWalker()
                 .map_err(|e| format!("RawViewWalker failed: {e}"))?;
-            let counter = Cell::new(0usize);
-            let node = walk(&root, &walker, "0".to_string(), 0, &counter)
-                .map_err(|e| format!("UIA walk failed: {e}"))?;
-            Ok(vec![node])
+            Ok((auto, walker))
         }
+    }
+
+    pub fn snapshot_result() -> Result<Vec<A11yNode>, String> {
+        let (auto, walker) = client()?;
+        let root =
+            unsafe { auto.GetRootElement() }.map_err(|e| format!("GetRootElement failed: {e}"))?;
+        let counter = Cell::new(0usize);
+        let node = walk(&root, &walker, "0".to_string(), 0, &counter)
+            .map_err(|e| format!("UIA walk failed: {e}"))?;
+        Ok(vec![node])
+    }
+
+    pub fn probe(at: Option<(f64, f64)>) -> Result<(A11yNode, String), String> {
+        let (auto, walker) = client()?;
+        let el = unsafe {
+            match at {
+                Some((x, y)) => auto.ElementFromPoint(POINT {
+                    x: x as i32,
+                    y: y as i32,
+                }),
+                None => auto.GetFocusedElement(),
+            }
+        }
+        .map_err(|e| format!("UIA probe failed: {e}"))?;
+        // depth = MAX_DEPTH: this element only, no children.
+        let node = walk(&el, &walker, "probe".to_string(), MAX_DEPTH, &Cell::new(0))?;
+        Ok((node, urls_above(el, &walker)))
+    }
+
+    fn urls_above(mut el: IUIAutomationElement, walker: &IUIAutomationTreeWalker) -> String {
+        let mut urls = Vec::new();
+        for _ in 0..64 {
+            unsafe {
+                if el.CurrentControlType() == Ok(UIA_DocumentControlTypeId) {
+                    let value = el
+                        .GetCurrentPattern(UIA_ValuePatternId)
+                        .and_then(|p| p.cast::<IUIAutomationValuePattern>())
+                        .and_then(|p| p.CurrentValue());
+                    if let Ok(v) = value.map(|v| v.to_string()) {
+                        if is_url(&v) {
+                            urls.push(v);
+                        }
+                    }
+                }
+                match walker.GetParentElement(&el) {
+                    Ok(parent) => el = parent,
+                    Err(_) => break,
+                }
+            }
+        }
+        urls.join(" ")
     }
 
     fn walk(
@@ -209,43 +266,26 @@ mod win {
             let enabled_raw = el.CurrentIsEnabled().unwrap_or_default().as_bool();
             let enabled = enabled_raw && !offscreen;
 
-            let (rect, _raw) = match el.CurrentBoundingRectangle() {
-                Ok(r) => {
-                    if r.left == i32::MIN
-                        || r.top == i32::MIN
-                        || r.right == i32::MAX
-                        || r.bottom == i32::MAX
-                    {
-                        (
-                            Rect {
-                                x: 0.0,
-                                y: 0.0,
-                                w: 0.0,
-                                h: 0.0,
-                            },
-                            r,
-                        )
-                    } else {
-                        (
-                            Rect {
-                                x: r.left as f64,
-                                y: r.top as f64,
-                                w: ((r.right - r.left).max(0)) as f64,
-                                h: ((r.bottom - r.top).max(0)) as f64,
-                            },
-                            r,
-                        )
+            let rect = match el.CurrentBoundingRectangle() {
+                Ok(r)
+                    if r.left != i32::MIN
+                        && r.top != i32::MIN
+                        && r.right != i32::MAX
+                        && r.bottom != i32::MAX =>
+                {
+                    Rect {
+                        x: r.left as f64,
+                        y: r.top as f64,
+                        w: ((r.right - r.left).max(0)) as f64,
+                        h: ((r.bottom - r.top).max(0)) as f64,
                     }
                 }
-                Err(_) => (
-                    Rect {
-                        x: 0.0,
-                        y: 0.0,
-                        w: 0.0,
-                        h: 0.0,
-                    },
-                    windows::Win32::Foundation::RECT::default(),
-                ),
+                _ => Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 0.0,
+                    h: 0.0,
+                },
             };
 
             // Pattern probes.
@@ -368,6 +408,12 @@ mod t {
         // removed simply absent
         let cur = vec![prev[0].clone()];
         assert!(delta_nodes(&cur, &prev).is_empty());
+    }
+    #[test]
+    fn only_urls_count_as_urls() {
+        assert!(is_url("https://evil.example/x"));
+        assert!(!is_url("notes: rm -rf"));
+        assert!(!is_url("https://a b"));
     }
     #[test]
     fn mock_delta_uses_delta_nodes() {

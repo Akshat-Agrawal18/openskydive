@@ -145,8 +145,8 @@ fn perception_sized(iters: usize, w: usize, h: usize) -> f64 {
     let mut cur = vec![0u8; w * h * 4];
     let t0 = Instant::now();
     for i in 0..iters {
-        let bx = (i * 7) % (w - 8);
-        let by = (i * 5) % (h - 8);
+        let bx = (i * 7) % (w - 7);
+        let by = (i * 5) % (h - 7);
         for row in 0..8usize {
             for col in 0..8usize {
                 let idx = ((by + row) * w + (bx + col)) * 4;
@@ -207,6 +207,7 @@ mod tests {
         let v = perception_fullres_us(20, 1920, 1080);
         assert!(v > 0.0 && v.is_finite(), "fullres_us={v}");
         assert_eq!(perception_fullres_us(10, 4, 4), 0.0);
+        assert!(perception_fullres_us(2, 8, 8).is_finite()); // block fills frame
         assert_eq!(perception_fullres_us(0, 1920, 1080), 0.0);
         // sized helper agrees with the 320x200 entry point's contract
         assert!(perception_sized(20, 320, 200) > 0.0);
