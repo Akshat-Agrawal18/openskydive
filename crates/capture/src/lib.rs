@@ -125,9 +125,20 @@ pub trait ScreenCapture {
 /// bottom-up rows, BGRA bytes, alpha forced to 255 for viewer compat).
 /// Pure; used by the CLI Screenshot action. BMP is uncompressed, so the
 /// output size is exactly `54 + w*h*4`.
+/// Fields of CapturedFrame are pub, so callers can bypass `new()`: this
+/// re-validates dimensions/length and returns an empty Vec on any
+/// mismatch or >4GiB overflow instead of panicking/truncating.
 pub fn frame_to_bmp(frame: &CapturedFrame) -> Vec<u8> {
     let (w, h) = (frame.w, frame.h);
-    let pixel_bytes = (w as usize) * (h as usize) * 4;
+    let Some(pixel_bytes) = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|n| n.checked_mul(4))
+    else {
+        return Vec::new();
+    };
+    if frame.rgba.len() != pixel_bytes || pixel_bytes > (u32::MAX as usize) - 54 {
+        return Vec::new();
+    }
     let file_size = 54u32 + pixel_bytes as u32;
     let mut out = Vec::with_capacity(file_size as usize);
     out.extend_from_slice(b"BM");
@@ -393,6 +404,23 @@ mod t {
         assert_eq!(&bmp[58..62], &[255, 255, 255, 255]);
         // then top-left (red) as BGRA
         assert_eq!(&bmp[62..66], &[0, 0, 255, 255]);
+    }
+    #[test]
+    fn frame_to_bmp_rejects_invalid_frame() {
+        // pub-field bypass of CapturedFrame::new with short buffer
+        let bad = CapturedFrame {
+            w: 2,
+            h: 2,
+            rgba: vec![0u8; 3],
+        };
+        assert!(frame_to_bmp(&bad).is_empty());
+        let zero = CapturedFrame {
+            w: 0,
+            h: 0,
+            rgba: vec![],
+        };
+        // 0x0 encodes a header-only BMP (54 bytes) — len consistent, no panic
+        assert_eq!(frame_to_bmp(&zero).len(), 54);
     }
     #[test]
     fn grab_smoke_env_gated() {

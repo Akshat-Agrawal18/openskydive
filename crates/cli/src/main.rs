@@ -536,6 +536,10 @@ fn save_screenshot(explicit: Option<&str>) {
     match open_skydive_capture::ScreenCapture::grab(&*cap) {
         Ok(frame) => {
             let bmp = frame_to_bmp(&frame);
+            if bmp.is_empty() {
+                println!("  [shot] encode failed: invalid frame");
+                return;
+            }
             match std::fs::write(path, &bmp) {
                 Ok(()) => println!(
                     "  [shot] saved {path} {}x{} bytes={}",
