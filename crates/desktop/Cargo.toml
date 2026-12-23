@@ -1,0 +1,21 @@
+[workspace]
+
+[package]
+name = "open-skydive-desktop"
+version = "0.5.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[[bin]]
+name = "open-skydive-desktop"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.30", default-features = false, features = ["glow", "default_fonts"] }
+open-skydive-a11y = { path = "../a11y" }
+open-skydive-actuator = { path = "../actuator" }
+open-skydive-capture = { path = "../capture" }
+open-skydive-guardrails = { path = "../guardrails" }
+open-skydive-ipc = { path = "../ipc" }
+open-skydive-overlay = { path = "../overlay" }
+open-skydive-store = { path = "../store" }
