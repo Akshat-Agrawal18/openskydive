@@ -57,7 +57,17 @@ cargo run -p open-skydive-cli -- history                       # recorded runs, 
 cargo run -p open-skydive-cli -- doctor --live-probe           # timed grab/a11y/guardrail vs budgets
 cargo run -p open-skydive-cli -- config
 cargo run -p open-skydive-cli -- help
+# Desktop app (separate workspace member; Windows/Linux/macOS):
+cargo run --manifest-path crates/desktop/Cargo.toml
 ```
+
+The desktop app is a minimal, big-button GUI (designed for a 5-year-old:
+"Take a picture", "Do the demo", "What's on screen?", "Show what
+happened") on the locked palette Warm Paper `#F7F6F2` / Soft Mist
+`#EBF0EC` / Deep Sage `#2D4C45`, amber `#C48B5C` reserved for success,
+optional Night mode (`#121715`/`#1B2320`/`#6FA194`/`#EDEFEB`).
+Dry-run/safe by default; real clicks sit behind a "Grown-up switch"
+(Windows only — Linux/macOS backends are still in progress).
 
 No-args and `bench` both run the bench (backwards compatible).
 
@@ -120,11 +130,24 @@ allow_apps = []
   only. Real `SendInput` requires `--live` on Windows.
 - **Serve mode:** `serve` speaks NDJSON over TCP (`--addr`) or a local
   socket (`--unix PATH`: AF_UNIX on Unix, named pipe `\\.\pipe\<label>` on
-  Windows) — one `Action` or `{"action":…,"confirmed":bool}` per line,
-  verdict JSON back. Same validation + guardrails gate; confirm-gated
-  actions dispatch only with `"confirmed":true`. Dry-run unless `--live`.
-  Lines are capped at 1 MiB (over-cap → `line-too-large` block + close) and
-  idle TCP/unix connections time out after 60 s.
+  Windows) — one `Action` or `{"action":…,"confirmed":bool,"token":"…"}`
+  per line, verdict JSON back. Same validation + guardrails gate, with
+  guardrail context from a per-connection a11y snapshot. Security:
+  `--live` serve refuses non-loopback binds (hostnames are *resolved*;
+  all must be loopback) and refuses to start without
+  `OPEN_SKYDRIVE_SERVE_TOKEN`; every live envelope must carry that token,
+  and live serve **never** honors wire `confirmed` (human confirmation
+  happens only locally via `run`/overlay). Dry-run honors `confirmed`.
+  Lines are capped at 1 MiB (over-cap → `line-too-large` block + close),
+  idle connections time out after 60 s and connections end after 120 s /
+  10k lines. The Windows pipe is created with an owner-only DACL; the
+  Unix socket is chmod 0600 and only stale *sockets* are unlinked.
+- **Policy fail-closed:** a malformed `guardrails.toml` or unknown key
+  aborts startup instead of silently downgrading to an empty allow-all
+  policy.
+- **Hard stop wired:** in live mode a watcher feeds physical Esc presses
+  into Esc+Esc abort; a partial `SendInput` failure releases stuck
+  keys/buttons.
 - **Agent loop:** `run --steps N` (1–20, default 1) iterates
   perceive→act; steps after the first re-snapshot the a11y tree and send
   only the delta (added/changed nodes) to the brain.
@@ -169,6 +192,7 @@ them with timed on-screen grab/diff/snapshot measurements.
 | `crates/store` | `run-notes.md` scratchpad + SQLite-persistent priority queue (smaller = more urgent, FIFO tie-break) and run history; tracked root `notes.md` is the human dev log |
 | `crates/bench` | Synthetic guardrail-recall + perception benchmarks |
 | `crates/cli` | `open-skydive` binary (`bench`/`doctor`/`config`/`run`/`serve`/`history`/`help`) |
+| `crates/desktop` | `open-skydive-desktop` egui app (standalone workspace; Windows verified live, Linux/macOS CI-compiled) |
 
 ## CI
 

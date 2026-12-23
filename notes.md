@@ -257,6 +257,11 @@ not `Option<>`, `CoCreateInstance(&CUIAutomation,…)` not `::new()`,
 | `chore(deps):` | v5 lockfile |
 | `chore(release):` | v5 0.5.0 bump |
 | `docs:` (v5 entry) | v5 docs |
+| `fix(serve):`/`fix(guardrails):`/`fix(brain):`/`fix(ipc):`/`fix(policy):`/`fix(store):`/`fix(capture):`/`fix(actuator):`/`fix(cli):` | v6 security series |
+| `feat(desktop):`/`style(desktop):` | v6 desktop app + design system |
+| `ci:`/`ci(desktop):` | v6 CI pinning + desktop workflow |
+| `chore(release):` | v6 0.6.0 bump |
+| `docs:` (v6 entry) | v6 docs |
 
 Exact hashes: `git log --oneline`.
 
@@ -445,6 +450,65 @@ overlay 3); clippy `-D warnings` clean Windows + Linux-target pure crates;
 fmt clean. Tag + Release after CI on this HEAD is green. `--live` still
 never executed; loop behavior with a real brain provider is unverified on
 this host (no provider keys) — demo path + parser/unit verified.
+
+## v6 (0.6.0) — full security hardening + desktop app (2026-12-23)
+
+Explorer audit (23 findings) drove this release; every commit pushed
+immediately. Chunks: `072d91f` loopback-live refusal · `bd86057` guardrail
+expansion · `579125b` brain hardening · `e30f182` desktop crate ·
+`ac212c4` ipc bounds/token · `1f54ad6` desktop design system ·
+`32b3077` serve token/ctx/caps · `ef65f5d` policy fail-closed ·
+`85ab1e4` store perms · `9f60fbb` capture encode safety · `b27238b`
+actuator cleanup · `ebf3ce2` Esc watcher + app ctx · `e664e92` pipe DACL ·
+`53108e7` CI pinning · `eaf72b2` cfg-unix fixes · `3021e89` desktop CI ·
+`bf1b6e1` winit features · `4ca3a9a` 0.6.0 bump · docs after.
+
+Security fixes by audit item:
+- Serve: `--live` requires `OPEN_SKYDRIVE_SERVE_TOKEN` (envelope token,
+  constant-time compare); live never honors wire `confirmed`; loopback
+  check resolves hostnames (all must be loopback); per-connection a11y
+  snapshot feeds guardrail ctx; 120s/10k-line conn caps; DryRun log cap;
+  pipe owner-only DACL `D:P(A;;GA;;;OW)` (CO verified broken for pipes);
+  unix socket unlink-only-sockets + chmod 0600.
+- Guardrails: keys in haystack; destructive patterns (del/erase /f,
+  diskpart, vssadmin, cipher /w, shutdown, dd of=/dev/, delete from,
+  xp_cmdshell, powershell -enc, git reset --hard, curl|shell, chmod 777,
+  rm -Recurse); Drag is Tier-2; Launch-of-shell and Win+R/Alt+F4 and
+  force-push confirm. Esc watcher wired in live run/serve; foreground
+  title stamped as root name so deny/allow apps engage.
+- Brain: SYSTEM_PROMPT marks task+a11y untrusted (prompt-injection);
+  plaintext-http to non-loopback refused; redirects(0); write timeout;
+  1MB response cap; Gemini key as header (was URL query) + model charset
+  allowlist; endpoint display redacts userinfo/query; plans capped at
+  32 actions / 10k text / 8 keys.
+- IPC: validate bounds (text/keys/target_id/coords), Move/Scroll/Launch
+  required fields, iterative depth-capped tree search.
+- Policy/store/capture/actuator: TOML fail-closed + deny_unknown_fields;
+  notes/db 0600 + symlink refusal, tasks/history caps; frame_to_bmp
+  re-validates; partial SendInput releases stuck keys/buttons; screenshot
+  symlink refusal (cli+desktop).
+- CI: SHAs pinned, `permissions: contents: read`, persist-credentials
+  false, `--locked`; concurrency cancel superseded (this also kills the
+  failure-email spam from push-per-commit intermediate runs).
+
+Desktop app (`crates/desktop`, egui 0.30, standalone workspace):
+5yo-first minimal UI on the provided locked palette (Warm Paper/Soft Mist/
+Deep Sage/Charcoal/Slate, amber only on success, Night mode toggle,
+generous whitespace). Windows: runs live here (launch+snapshot QA done).
+Linux/macOS: same source, CI check+test green (desktop workflow, incl.
+apt GUI deps + winit wayland/x11 features). Runtime backends on
+Linux/macOS are still stubs — the app says so plainly.
+
+Evidence: workspace tests **125 passed** (cli 21, brain 39, ipc 17,
+guardrails 17, capture 7, store 9, actuator 5, bench 4, a11y 3, overlay 3)
++ desktop 11; clippy `-D warnings` clean win + linux pure crates; CI green
+windows/linux/macos (build+desktop workflows). `--live` dispatch still
+never executed (by design); live-serve token path unit-tested + refusal
+smoked, not live-driven.
+
+Deferred (documented, not hidden): overlay confirm accepts injected keys
+from same-session processes (needs LL hook flag check); pipe DACL falls
+back to default ACL with warning if SDDL conversion fails.
 
 ---
 
