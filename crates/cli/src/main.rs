@@ -38,6 +38,7 @@ const PROVIDER_VARS: &[&str] = &[
 ];
 
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TomlPolicy {
     #[serde(default)]
     deny_domains: Vec<String>,
@@ -93,16 +94,11 @@ fn load_policy(explicit: Option<&str>) -> Result<(Policy, String), String> {
         return Ok((Policy::default(), "<default>".to_string()));
     }
     let text = std::fs::read_to_string(&path).map_err(|e| format!("cannot read {path}: {e}"))?;
+    // Fail-closed: an unparseable policy (typo'd key, broken TOML) must
+    // never silently downgrade to an empty allow-everything policy.
     match toml::from_str::<TomlPolicy>(&text) {
         Ok(t) => Ok((Policy::from(t), path)),
-        Err(e) => {
-            if is_explicit {
-                Err(format!("cannot parse {path}: {e}"))
-            } else {
-                eprintln!("warning: cannot parse {path}: {e}; using default policy");
-                Ok((Policy::default(), "<default>".to_string()))
-            }
-        }
+        Err(e) => Err(format!("cannot parse {path}: {e}")),
     }
 }
 
@@ -526,6 +522,14 @@ fn snapshot_nodes() -> Vec<A11yNode> {
 /// or dry-run simulated it). Default path ./open-skydive-shot.bmp.
 fn save_screenshot(explicit: Option<&str>) {
     let path = explicit.unwrap_or("open-skydive-shot.bmp");
+    // Refuse to follow a pre-planted symlink at the output path (would
+    // overwrite the link target with a full-screen capture).
+    if let Ok(md) = std::fs::symlink_metadata(path) {
+        if md.file_type().is_symlink() {
+            println!("  [shot] refused: {path} is a symlink");
+            return;
+        }
+    }
     let cap = platform_capture();
     // UFCS: trait object call without importing the trait (unused-import
     // lint on non-Windows otherwise).
@@ -1657,6 +1661,21 @@ mod tests {
         assert!(empty.deny_domains.is_empty());
         assert!(empty.deny_apps.is_empty());
         assert!(empty.allow_apps.is_empty());
+    }
+
+    #[test]
+    fn load_policy_malformed_and_unknown_field_fail_closed() {
+        let base = std::env::temp_dir().join(format!(
+            "open-skydive-bad-policy-{}.toml",
+            std::process::id()
+        ));
+        // malformed TOML
+        std::fs::write(&base, "deny_apps = [").unwrap();
+        assert!(load_policy(Some(base.to_str().unwrap())).is_err());
+        // unknown key (typo'd denylist name) must not silently drop
+        std::fs::write(&base, "deny_appz = [\"x\"]\n").unwrap();
+        assert!(load_policy(Some(base.to_str().unwrap())).is_err());
+        let _ = std::fs::remove_file(&base);
     }
 
     #[test]

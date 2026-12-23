@@ -236,6 +236,14 @@ impl DesktopApp {
         match open_skydive_capture::ScreenCapture::grab(&*cap) {
             Ok(frame) => {
                 let bmp = open_skydive_capture::frame_to_bmp(&frame);
+                // Never follow a pre-planted symlink at the output path.
+                if std::fs::symlink_metadata(SHOT_PATH)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false)
+                {
+                    self.set_status(OOPS);
+                    return;
+                }
                 match std::fs::write(SHOT_PATH, &bmp) {
                     Ok(()) => self.set_success("Picture saved!"),
                     Err(_) => self.set_status(OOPS),
