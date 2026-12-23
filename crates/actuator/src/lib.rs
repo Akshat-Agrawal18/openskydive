@@ -22,13 +22,22 @@ impl Actuator for MockActuator {
     }
 }
 
+/// Max retained dry-run log lines; beyond this only a counter grows, so a
+/// long-lived serve process cannot be memory-exhausted by log spam.
+pub const DRY_RUN_LOG_CAP: usize = 10_000;
+
 /// Records (non-secret) shape of actions; never logs text content itself.
 #[derive(Default)]
 pub struct DryRunActuator {
     pub log: Vec<String>,
+    pub dropped: u64,
 }
 impl Actuator for DryRunActuator {
     fn dispatch(&mut self, a: &Action) -> Result<(), String> {
+        if self.log.len() >= DRY_RUN_LOG_CAP {
+            self.dropped += 1;
+            return Ok(());
+        }
         self.log.push(format!(
             "{:?} x={:?} y={:?} x2={:?} y2={:?} keys={:?} ms={:?} text_len={:?}",
             a.verb,

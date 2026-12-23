@@ -33,6 +33,7 @@ const PROVIDER_VARS: &[&str] = &[
     "OPENROUTER_MODEL",
     "OPEN_SKYDRIVE_BRAIN",
     "OPEN_SKYDRIVE_NOTES",
+    "OPEN_SKYDRIVE_SERVE_TOKEN",
     "OPEN_SKYDRIVE_TEST_GRAB",
 ];
 
@@ -80,7 +81,7 @@ flags:\n\
 env vars (names only, values never printed):\n\
   OPENAI_API_KEY ANTHROPIC_API_KEY GEMINI_API_KEY GOOGLE_API_KEY OPENROUTER_API_KEY\n\
   OPENAI_BASE_URL OPENAI_MODEL ANTHROPIC_MODEL CLAUDE_MODEL GEMINI_MODEL OPENROUTER_MODEL\n\
-  OPEN_SKYDRIVE_BRAIN OPEN_SKYDRIVE_NOTES OPEN_SKYDRIVE_TEST_GRAB"
+  OPEN_SKYDRIVE_BRAIN OPEN_SKYDRIVE_NOTES OPEN_SKYDRIVE_SERVE_TOKEN (required for serve --live) OPEN_SKYDRIVE_TEST_GRAB"
 }
 
 fn load_policy(explicit: Option<&str>) -> Result<(Policy, String), String> {
@@ -1014,10 +1015,33 @@ fn response_json(r: &ActionResponse) -> String {
     serde_json::to_string(r).unwrap_or_else(|_| "{}".to_string())
 }
 
+/// Constant-time-ish equality for the serve token (length still leaks,
+/// acceptable; avoids early-exit timing on the secret bytes).
+fn ct_token_eq(a: &str, b: &str) -> bool {
+    let (x, y) = (a.as_bytes(), b.as_bytes());
+    let mut diff = x.len() ^ y.len();
+    for i in 0..x.len().max(y.len()) {
+        diff |= usize::from(x.get(i).copied().unwrap_or(0) ^ y.get(i).copied().unwrap_or(0));
+    }
+    diff == 0
+}
+
 /// One NDJSON line in -> one JSON verdict out. Bare Action JSON is accepted
-/// (envelope confirmed=false). Confirm-gated actions dispatch only when the
-/// envelope carries confirmed=true (client-side human confirmation).
-fn handle_line<A: Actuator>(line: &str, guarded: &mut GuardedActuator<A>, ctx: &Ctx) -> String {
+/// (envelope confirmed=false). Security rules: live serve requires a
+/// per-boot token on every envelope; live serve NEVER honors wire
+/// `confirmed` (a client self-attesting human confirmation is not
+/// confirmation) — confirm-gated actions get a Confirm verdict back and
+/// dispatch only via local run/overlay paths; dry-run serve still honors
+/// confirmed (pure simulation).
+/// Guardrail ctx is derived from the per-connection a11y snapshot, so
+/// secure-field/label rules actually apply in serve mode.
+fn handle_line<A: Actuator>(
+    line: &str,
+    guarded: &mut GuardedActuator<A>,
+    nodes: &[A11yNode],
+    live: bool,
+    expected_token: Option<&str>,
+) -> String {
     let env = match serde_json::from_str::<ActionEnvelope>(line) {
         Ok(e) => e,
         Err(_) => match serde_json::from_str::<Action>(line) {
@@ -1030,14 +1054,23 @@ fn handle_line<A: Actuator>(line: &str, guarded: &mut GuardedActuator<A>, ctx: &
             }
         },
     };
-    guarded.ctx = ctx.clone();
+    if let Some(want) = expected_token {
+        let ok = env.token.as_deref().is_some_and(|t| ct_token_eq(t, want));
+        if !ok {
+            return response_json(&ActionResponse::blocked(
+                "unauthorized",
+                "missing or wrong serve token",
+            ));
+        }
+    }
+    guarded.ctx = ctx_for(&env.action, nodes);
     match guarded.dispatch(&env.action) {
         Ok(()) => response_json(&ActionResponse {
             verdict: GuardVerdict::allow(),
             dispatched: true,
         }),
         Err(e) if e.starts_with("confirm-required:") => {
-            if env.confirmed {
+            if env.confirmed && !live {
                 match guarded.dispatch_confirmed(&env.action) {
                     Ok(()) => response_json(&ActionResponse {
                         verdict: GuardVerdict::allow(),
@@ -1138,6 +1171,18 @@ fn parse_serve_args(args: &[String]) -> Result<ServeOpts, i32> {
 /// accept loop forever.
 const SERVE_MAX_LINE_BYTES: usize = 1 << 20;
 const SERVE_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+/// Absolute per-connection lifetime (slow-loris bound: idle timeouts reset
+/// per byte, this does not) and max actions per connection.
+const SERVE_CONN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
+const SERVE_MAX_LINES_PER_CONN: usize = 10_000;
+
+/// Live-serve security context: token required on every envelope, wire
+/// confirmations never honored (see handle_line).
+#[derive(Debug, Clone)]
+struct ServeSecurity {
+    live: bool,
+    token: Option<String>,
+}
 
 enum LineRead {
     Line(String),
@@ -1188,7 +1233,7 @@ fn read_capped_line<R: std::io::BufRead>(r: &mut R, cap: usize) -> LineRead {
 fn handle_conn<A: Actuator>(
     stream: std::net::TcpStream,
     guarded: &mut GuardedActuator<A>,
-    ctx: &Ctx,
+    sec: &ServeSecurity,
 ) {
     use std::io::{BufReader, Write};
     let _ = stream.set_read_timeout(Some(SERVE_IO_TIMEOUT));
@@ -1198,7 +1243,14 @@ fn handle_conn<A: Actuator>(
         Err(_) => return,
     };
     let mut writer = stream;
+    // Per-connection a11y snapshot for guardrail ctx (label/secure rules).
+    let nodes = snapshot_nodes();
+    let deadline = std::time::Instant::now() + SERVE_CONN_DEADLINE;
+    let mut lines = 0usize;
     loop {
+        if lines >= SERVE_MAX_LINES_PER_CONN || std::time::Instant::now() > deadline {
+            break;
+        }
         match read_capped_line(&mut reader, SERVE_MAX_LINE_BYTES) {
             LineRead::Eof => break,
             LineRead::TooLarge => {
@@ -1215,7 +1267,8 @@ fn handle_conn<A: Actuator>(
                 if t.is_empty() {
                     continue;
                 }
-                let resp = handle_line(t, guarded, ctx);
+                lines += 1;
+                let resp = handle_line(t, guarded, &nodes, sec.live, sec.token.as_deref());
                 if writeln!(writer, "{resp}").is_err() || writer.flush().is_err() {
                     break;
                 }
@@ -1227,11 +1280,11 @@ fn handle_conn<A: Actuator>(
 fn serve_loop<A: Actuator>(
     listener: std::net::TcpListener,
     guarded: &mut GuardedActuator<A>,
-    ctx: &Ctx,
+    sec: &ServeSecurity,
 ) -> i32 {
     for stream in listener.incoming() {
         match stream {
-            Ok(s) => handle_conn(s, guarded, ctx),
+            Ok(s) => handle_conn(s, guarded, sec),
             Err(e) => eprintln!("[serve] accept error: {e}"),
         }
     }
@@ -1264,7 +1317,7 @@ impl DupStream for std::fs::File {
 fn handle_conn_stream<A: Actuator, S: DupStream>(
     stream: S,
     guarded: &mut GuardedActuator<A>,
-    ctx: &Ctx,
+    sec: &ServeSecurity,
 ) {
     use std::io::BufReader;
     let mut reader = match stream.dup_stream() {
@@ -1272,7 +1325,13 @@ fn handle_conn_stream<A: Actuator, S: DupStream>(
         Err(_) => return,
     };
     let mut writer = stream;
+    let nodes = snapshot_nodes();
+    let deadline = std::time::Instant::now() + SERVE_CONN_DEADLINE;
+    let mut lines = 0usize;
     loop {
+        if lines >= SERVE_MAX_LINES_PER_CONN || std::time::Instant::now() > deadline {
+            break;
+        }
         match read_capped_line(&mut reader, SERVE_MAX_LINE_BYTES) {
             LineRead::Eof => break,
             LineRead::TooLarge => {
@@ -1289,7 +1348,8 @@ fn handle_conn_stream<A: Actuator, S: DupStream>(
                 if t.is_empty() {
                     continue;
                 }
-                let resp = handle_line(t, guarded, ctx);
+                lines += 1;
+                let resp = handle_line(t, guarded, &nodes, sec.live, sec.token.as_deref());
                 if writeln!(writer, "{resp}").is_err() || writer.flush().is_err() {
                     break;
                 }
@@ -1302,14 +1362,14 @@ fn handle_conn_stream<A: Actuator, S: DupStream>(
 fn serve_loop_unix<A: Actuator>(
     listener: UnixListener,
     guarded: &mut GuardedActuator<A>,
-    ctx: &Ctx,
+    sec: &ServeSecurity,
 ) -> i32 {
     for stream in listener.incoming() {
         match stream {
             Ok(s) => {
                 let _ = s.set_read_timeout(Some(SERVE_IO_TIMEOUT));
                 let _ = s.set_write_timeout(Some(SERVE_IO_TIMEOUT));
-                handle_conn_stream(s, guarded, ctx)
+                handle_conn_stream(s, guarded, sec)
             }
             Err(e) => eprintln!("[serve] accept error: {e}"),
         }
@@ -1329,7 +1389,11 @@ fn pipe_full_name(label: &str) -> String {
 }
 
 #[cfg(windows)]
-fn serve_loop_pipe<A: Actuator>(label: &str, guarded: &mut GuardedActuator<A>, ctx: &Ctx) -> i32 {
+fn serve_loop_pipe<A: Actuator>(
+    label: &str,
+    guarded: &mut GuardedActuator<A>,
+    sec: &ServeSecurity,
+) -> i32 {
     use std::os::windows::io::FromRawHandle;
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::GetLastError;
@@ -1374,19 +1438,48 @@ fn serve_loop_pipe<A: Actuator>(label: &str, guarded: &mut GuardedActuator<A>, c
             }
         }
         let file = unsafe { std::fs::File::from_raw_handle(handle.0 as _) };
-        handle_conn_stream(file, guarded, ctx);
+        handle_conn_stream(file, guarded, sec);
     }
 }
 
-/// Loopback check for serve binds. SocketAddr parse covers numeric forms;
-/// `localhost`/127.* prefixes cover the common named case. DNS names are
-/// deliberately NOT resolved (treat unresolved as non-loopback = safer).
+/// Loopback check for serve binds. Numeric forms parse directly; hostnames
+/// are RESOLVED and every resolved address must be loopback (a name like
+/// `127.evil.com` that resolves publicly must not pass). Unresolvable =
+/// non-loopback (fail-closed; bind would fail anyway).
 fn addr_is_loopback(addr: &str) -> bool {
+    use std::net::ToSocketAddrs;
     if let Ok(sa) = addr.parse::<std::net::SocketAddr>() {
         return sa.ip().is_loopback();
     }
-    let host = addr.rsplit_once(':').map(|(h, _)| h).unwrap_or(addr);
-    host == "localhost" || host.starts_with("127.") || host == "[::1]"
+    match addr.to_socket_addrs() {
+        Ok(it) => {
+            let v: Vec<_> = it.collect();
+            !v.is_empty() && v.iter().all(|a| a.ip().is_loopback())
+        }
+        Err(_) => false,
+    }
+}
+
+/// Live serve requires a per-boot token (env OPEN_SKYDRIVE_SERVE_TOKEN);
+/// without one we refuse to start rather than accept unauthenticated
+/// real-input requests. Dry-run serve needs no token.
+fn serve_security(live: bool) -> Result<ServeSecurity, String> {
+    if !live {
+        return Ok(ServeSecurity {
+            live: false,
+            token: None,
+        });
+    }
+    match std::env::var("OPEN_SKYDRIVE_SERVE_TOKEN") {
+        Ok(t) if !t.is_empty() => Ok(ServeSecurity {
+            live: true,
+            token: Some(t),
+        }),
+        _ => Err(
+            "refusing --live serve without OPEN_SKYDRIVE_SERVE_TOKEN (set a per-boot secret; clients send it as envelope \"token\")"
+                .to_string(),
+        ),
+    }
 }
 
 fn serve_cmd(args: &[String]) -> i32 {
@@ -1401,9 +1494,15 @@ fn serve_cmd(args: &[String]) -> i32 {
             return 1;
         }
     };
+    let sec = match serve_security(opts.live) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("[serve] {e}");
+            return 1;
+        }
+    };
     if let Some(unix_path) = &opts.unix {
         let guard = Arc::new(Guardrails::new(policy));
-        let ctx = Ctx::default();
         #[cfg(windows)]
         {
             println!(
@@ -1413,10 +1512,10 @@ fn serve_cmd(args: &[String]) -> i32 {
             );
             if opts.live {
                 let mut g = GuardedActuator::new(WinSendInput::new(), guard, Ctx::default());
-                return serve_loop_pipe(unix_path, &mut g, &ctx);
+                return serve_loop_pipe(unix_path, &mut g, &sec);
             }
             let mut g = GuardedActuator::new(DryRunActuator::default(), guard, Ctx::default());
-            return serve_loop_pipe(unix_path, &mut g, &ctx);
+            return serve_loop_pipe(unix_path, &mut g, &sec);
         }
         #[cfg(unix)]
         {
@@ -1424,8 +1523,16 @@ fn serve_cmd(args: &[String]) -> i32 {
                 eprintln!("[serve] --live unsupported on this platform");
                 return 1;
             }
-            // AF_UNIX bind fails if a stale socket file exists: remove first.
-            let _ = std::fs::remove_file(unix_path);
+            // AF_UNIX bind fails on a stale socket: unlink ONLY an existing
+            // socket file — never a regular file/symlink at that path.
+            if let Ok(md) = std::fs::symlink_metadata(unix_path) {
+                let ft = md.file_type();
+                if ft.is_symlink() || !ft.is_socket() {
+                    eprintln!("[serve] refusing to replace non-socket file at {unix_path}");
+                    return 1;
+                }
+                let _ = std::fs::remove_file(unix_path);
+            }
             let listener = match UnixListener::bind(unix_path) {
                 Ok(l) => l,
                 Err(e) => {
@@ -1433,16 +1540,20 @@ fn serve_cmd(args: &[String]) -> i32 {
                     return 1;
                 }
             };
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(unix_path, std::fs::Permissions::from_mode(0o600));
+            }
             println!(
                 "[serve] listening unix={unix_path} config={path} live={} (NDJSON per line; Ctrl-C to stop)",
                 opts.live
             );
             let mut g = GuardedActuator::new(DryRunActuator::default(), guard, Ctx::default());
-            return serve_loop_unix(listener, &mut g, &ctx);
+            return serve_loop_unix(listener, &mut g, &sec);
         }
         #[cfg(not(any(windows, unix)))]
         {
-            let _ = (guard, ctx);
+            let _ = guard;
             eprintln!("[serve] --unix unsupported on this platform");
             return 1;
         }
@@ -1472,12 +1583,11 @@ fn serve_cmd(args: &[String]) -> i32 {
         opts.live
     );
     let guard = Arc::new(Guardrails::new(policy));
-    let ctx = Ctx::default();
     if opts.live {
         #[cfg(windows)]
         {
             let mut g = GuardedActuator::new(WinSendInput::new(), guard, Ctx::default());
-            serve_loop(listener, &mut g, &ctx)
+            serve_loop(listener, &mut g, &sec)
         }
         #[cfg(not(windows))]
         {
@@ -1486,7 +1596,7 @@ fn serve_cmd(args: &[String]) -> i32 {
         }
     } else {
         let mut g = GuardedActuator::new(DryRunActuator::default(), guard, Ctx::default());
-        serve_loop(listener, &mut g, &ctx)
+        serve_loop(listener, &mut g, &sec)
     }
 }
 
@@ -1833,13 +1943,30 @@ mod tests {
         assert!(matches!(read_capped_line(&mut c, 64), LineRead::TooLarge));
     }
 
+    fn serve_nodes(label: &str, secure: bool) -> Vec<A11yNode> {
+        vec![node(
+            "n1",
+            label,
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 100.0,
+                h: 100.0,
+            },
+            secure,
+            vec![],
+        )]
+    }
+
     #[test]
     fn serve_bare_and_envelope_click_dispatch() {
         let mut g = guarded_dry(Ctx::default());
         let r = parse_resp(&handle_line(
             r#"{"verb":"click","x":1,"y":2}"#,
             &mut g,
-            &Ctx::default(),
+            &[],
+            false,
+            None,
         ));
         assert!(r.dispatched);
         assert_eq!(r.verdict.decision, open_skydive_ipc::Decision::Allow);
@@ -1847,23 +1974,24 @@ mod tests {
         let r2 = parse_resp(&handle_line(
             r#"{"action":{"verb":"click","x":3,"y":4}}"#,
             &mut g,
-            &Ctx::default(),
+            &[],
+            false,
+            None,
         ));
         assert!(r2.dispatched);
         assert_eq!(g.inner.log.len(), 2);
     }
 
     #[test]
-    fn serve_confirm_requires_envelope_confirmation() {
-        let ctx = Ctx {
-            target_label: "Pay Now checkout".into(),
-            ..Default::default()
-        };
-        let mut g = guarded_dry(ctx.clone());
+    fn serve_confirm_requires_envelope_confirmation_in_dry_run() {
+        let nodes = serve_nodes("Pay Now checkout", false);
+        let mut g = guarded_dry(Ctx::default());
         let r = parse_resp(&handle_line(
             r#"{"verb":"click","x":1,"y":2}"#,
             &mut g,
-            &ctx,
+            &nodes,
+            false,
+            None,
         ));
         assert!(!r.dispatched);
         assert_eq!(r.verdict.decision, open_skydive_ipc::Decision::Confirm);
@@ -1871,23 +1999,70 @@ mod tests {
         let r2 = parse_resp(&handle_line(
             r#"{"action":{"verb":"click","x":1,"y":2},"confirmed":true}"#,
             &mut g,
-            &ctx,
+            &nodes,
+            false,
+            None,
         ));
         assert!(r2.dispatched);
         assert_eq!(g.inner.log.len(), 1);
     }
 
     #[test]
+    fn serve_live_refuses_wire_confirm_and_bad_token() {
+        let nodes = serve_nodes("Pay Now checkout", false);
+        let mut g = guarded_dry(Ctx::default());
+        // live + wire confirmed:true + valid token -> still refused (Confirm verdict)
+        let r = parse_resp(&handle_line(
+            r#"{"action":{"verb":"click","x":1,"y":2},"confirmed":true,"token":"sekret"}"#,
+            &mut g,
+            &nodes,
+            true,
+            Some("sekret"),
+        ));
+        assert!(!r.dispatched);
+        assert_eq!(r.verdict.decision, open_skydive_ipc::Decision::Confirm);
+        // live + wrong token -> unauthorized, nothing dispatched
+        let r2 = parse_resp(&handle_line(
+            r#"{"action":{"verb":"click","x":1,"y":2},"token":"wrong"}"#,
+            &mut g,
+            &nodes,
+            true,
+            Some("sekret"),
+        ));
+        assert!(!r2.dispatched);
+        assert_eq!(r2.verdict.rule.as_deref(), Some("unauthorized"));
+        // live + no token -> unauthorized
+        let r3 = parse_resp(&handle_line(
+            r#"{"verb":"click","x":1,"y":2}"#,
+            &mut g,
+            &nodes,
+            true,
+            Some("sekret"),
+        ));
+        assert_eq!(r3.verdict.rule.as_deref(), Some("unauthorized"));
+        // live + valid token + plain click -> dispatched
+        let r4 = parse_resp(&handle_line(
+            r#"{"action":{"verb":"click","x":1,"y":2},"token":"sekret"}"#,
+            &mut g,
+            &[],
+            true,
+            Some("sekret"),
+        ));
+        assert!(r4.dispatched);
+        assert_eq!(g.inner.log.len(), 1);
+        assert!(ct_token_eq("sekret", "sekret") && !ct_token_eq("sekret", "sekrex"));
+    }
+
+    #[test]
     fn serve_blocks_secure_invalid_and_garbage() {
-        let secure = Ctx {
-            target_secure: true,
-            ..Default::default()
-        };
-        let mut g = guarded_dry(secure.clone());
+        let nodes = serve_nodes("anything", true);
+        let mut g = guarded_dry(Ctx::default());
         let r = parse_resp(&handle_line(
             r#"{"verb":"click","x":1,"y":2}"#,
             &mut g,
-            &secure,
+            &nodes,
+            false,
+            None,
         ));
         assert!(!r.dispatched);
         assert_eq!(r.verdict.rule.as_deref(), Some("secure-field"));
@@ -1895,10 +2070,12 @@ mod tests {
         let r2 = parse_resp(&handle_line(
             r#"{"verb":"click","x":1}"#,
             &mut g2,
-            &Ctx::default(),
+            &[],
+            false,
+            None,
         ));
         assert_eq!(r2.verdict.rule.as_deref(), Some("invalid-action"));
-        let r3 = parse_resp(&handle_line("not json", &mut g2, &Ctx::default()));
+        let r3 = parse_resp(&handle_line("not json", &mut g2, &[], false, None));
         assert_eq!(r3.verdict.rule.as_deref(), Some("bad-request"));
         assert!(g.inner.log.is_empty() && g2.inner.log.is_empty());
     }
