@@ -1677,7 +1677,7 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "open-skydive-a11y"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "open-skydive-ipc",
  "windows",
@@ -1685,7 +1685,7 @@ dependencies = [
 
 [[package]]
 name = "open-skydive-actuator"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "open-skydive-guardrails",
  "open-skydive-ipc",
@@ -1694,7 +1694,7 @@ dependencies = [
 
 [[package]]
 name = "open-skydive-capture"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "open-skydive-ipc",
  "windows",
@@ -1702,7 +1702,7 @@ dependencies = [
 
 [[package]]
 name = "open-skydive-desktop"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "eframe",
  "open-skydive-a11y",
@@ -1716,7 +1716,7 @@ dependencies = [
 
 [[package]]
 name = "open-skydive-guardrails"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "open-skydive-ipc",
  "serde",
@@ -1724,7 +1724,7 @@ dependencies = [
 
 [[package]]
 name = "open-skydive-ipc"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1732,14 +1732,14 @@ dependencies = [
 
 [[package]]
 name = "open-skydive-overlay"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "windows",
 ]
 
 [[package]]
 name = "open-skydive-store"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "rusqlite",
 ]
