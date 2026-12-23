@@ -1440,10 +1440,12 @@ fn serve_loop_unix<A: Actuator>(
 #[cfg(any(windows, test))]
 fn pipe_full_name(label: &str) -> String {
     if label.starts_with(r"\\.\pipe\") {
-        label.to_string()
-    } else {
-        format!(r"\\.\pipe\{label}")
+        return label.to_string();
     }
+    // Bare labels: keep only the final path segment (reject dirs/UNC tricks).
+    let seg = label.rsplit(['\\', '/']).next().unwrap_or("").trim();
+    let seg = if seg.is_empty() { "open-skydive" } else { seg };
+    format!(r"\\.\pipe\{seg}")
 }
 
 #[cfg(windows)]
@@ -1454,13 +1456,39 @@ fn serve_loop_pipe<A: Actuator>(
 ) -> i32 {
     use std::os::windows::io::FromRawHandle;
     use windows::core::PCWSTR;
-    use windows::Win32::Foundation::GetLastError;
+    use windows::Win32::Foundation::{GetLastError, LocalFree, HLOCAL};
+    use windows::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
+    use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
     use windows::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
     use windows::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_WAIT,
     };
     let full = pipe_full_name(label);
     let wide: Vec<u16> = full.encode_utf16().chain(std::iter::once(0)).collect();
+    // Owner-only DACL: "D:P(A;;GA;;;OW)" = protected DACL, GENERIC_ALL for
+    // Owner Rights (the pipe creator). CO is not substituted for pipes.
+    // Without this the default pipe DACL lets other local accounts connect.
+    // Falls back to default ACL (with a warning) if SDDL conversion fails.
+    let sddl: Vec<u16> = "D:P(A;;GA;;;OW)\0".encode_utf16().collect();
+    let mut p_sd = PSECURITY_DESCRIPTOR(std::ptr::null_mut());
+    let sd_ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            PCWSTR(sddl.as_ptr()),
+            1, // SDDL_REVISION_1
+            &mut p_sd,
+            None,
+        )
+    }
+    .is_ok();
+    let mut sa = SECURITY_ATTRIBUTES::default();
+    let sa_ptr: Option<*const SECURITY_ATTRIBUTES> = if sd_ok {
+        sa.nLength = std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32;
+        sa.lpSecurityDescriptor = p_sd.0;
+        Some(&sa)
+    } else {
+        eprintln!("[serve] warning: owner-only pipe DACL unavailable; using default ACL");
+        None
+    };
     loop {
         // One instance at a time (sequential accept, like the TCP loop);
         // the File owns the handle and closing it ends the instance.
@@ -1473,13 +1501,18 @@ fn serve_loop_pipe<A: Actuator>(
                 65536,
                 65536,
                 0,
-                None,
+                sa_ptr,
             )
         };
         if handle.is_invalid() {
             eprintln!("[serve] CreateNamedPipeW {full} failed err={:?}", unsafe {
                 GetLastError()
             });
+            if sd_ok {
+                unsafe {
+                    let _ = LocalFree(HLOCAL(p_sd.0 as _));
+                }
+            }
             return 1;
         }
         match unsafe { ConnectNamedPipe(handle, None) } {
@@ -1491,6 +1524,11 @@ fn serve_loop_pipe<A: Actuator>(
                         GetLastError()
                     });
                     let _f = unsafe { std::fs::File::from_raw_handle(handle.0 as _) };
+                    if sd_ok {
+                        unsafe {
+                            let _ = LocalFree(HLOCAL(p_sd.0 as _));
+                        }
+                    }
                     return 1;
                 }
             }
@@ -1964,7 +2002,9 @@ mod tests {
     fn pipe_full_name_cases() {
         assert_eq!(pipe_full_name("open-skydive"), r"\\.\pipe\open-skydive");
         assert_eq!(pipe_full_name(r"\\.\pipe\custom"), r"\\.\pipe\custom");
-        assert_eq!(pipe_full_name(""), r"\\.\pipe\");
+        assert_eq!(pipe_full_name(""), r"\\.\pipe\open-skydive");
+        assert_eq!(pipe_full_name(r"C:\evil\other"), r"\\.\pipe\other");
+        assert_eq!(pipe_full_name("a/b/c"), r"\\.\pipe\c");
     }
 
     #[test]
