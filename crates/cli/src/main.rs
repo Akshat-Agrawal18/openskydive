@@ -514,7 +514,9 @@ fn parse_run_args(args: &[String]) -> Result<RunOpts, i32> {
 /// edges into Guardrails::on_escape (Esc+Esc within 500ms aborts). Returns
 /// a stop flag; dropping/setting it ends the poll thread. Non-Windows: no-op.
 fn spawn_escape_watcher(guard: Arc<Guardrails>) -> Arc<std::sync::atomic::AtomicBool> {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::AtomicBool;
+    #[cfg(windows)]
+    use std::sync::atomic::Ordering;
     let stop = Arc::new(AtomicBool::new(false));
     #[cfg(windows)]
     {
@@ -1616,6 +1618,7 @@ fn serve_cmd(args: &[String]) -> i32 {
         }
         #[cfg(unix)]
         {
+            use std::os::unix::fs::FileTypeExt;
             if opts.live {
                 eprintln!("[serve] --live unsupported on this platform");
                 return 1;
