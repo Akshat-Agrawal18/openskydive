@@ -135,19 +135,56 @@ fn screen_summary(nodes: &[A11yNode]) -> (usize, Vec<String>) {
     (flat.len(), labels)
 }
 
-fn teal() -> egui::Color32 {
-    egui::Color32::from_rgb(0x0F, 0x76, 0x6E)
+/// Design system (locked):
+/// 60% Warm Paper #F7F6F2 bg · 30% Soft Mist #EBF0EC surfaces ·
+/// 10% Deep Sage #2D4C45 primary CTA · Warm Amber #C48B5C reserved for
+/// success/value moments only · Charcoal #1E2421 text · Slate #5C6661
+/// secondary. Dark: #121715 bg · #1B2320 cards · #6FA194 CTA · #EDEFEB text.
+/// Never pure white on pure black; generous whitespace everywhere.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Palette {
+    bg: egui::Color32,
+    surface: egui::Color32,
+    cta: egui::Color32,
+    cta_text: egui::Color32,
+    text: egui::Color32,
+    secondary: egui::Color32,
 }
 
-fn big_button(text: &str, width: f32) -> egui::Button<'static> {
+const WARM_AMBER: egui::Color32 = egui::Color32::from_rgb(0xC4, 0x8B, 0x5C);
+
+impl Palette {
+    fn light() -> Self {
+        Self {
+            bg: egui::Color32::from_rgb(0xF7, 0xF6, 0xF2),
+            surface: egui::Color32::from_rgb(0xEB, 0xF0, 0xEC),
+            cta: egui::Color32::from_rgb(0x2D, 0x4C, 0x45),
+            cta_text: egui::Color32::from_rgb(0xF7, 0xF6, 0xF2),
+            text: egui::Color32::from_rgb(0x1E, 0x24, 0x21),
+            secondary: egui::Color32::from_rgb(0x5C, 0x66, 0x61),
+        }
+    }
+    fn dark() -> Self {
+        Self {
+            bg: egui::Color32::from_rgb(0x12, 0x17, 0x15),
+            surface: egui::Color32::from_rgb(0x1B, 0x23, 0x20),
+            cta: egui::Color32::from_rgb(0x6F, 0xA1, 0x94),
+            cta_text: egui::Color32::from_rgb(0x12, 0x17, 0x15),
+            text: egui::Color32::from_rgb(0xED, 0xEF, 0xEB),
+            secondary: egui::Color32::from_rgb(0x9A, 0xA8, 0xA2),
+        }
+    }
+}
+
+fn big_button(text: &str, width: f32, pal: Palette) -> egui::Button<'static> {
     egui::Button::new(
         egui::RichText::new(text.to_string())
             .size(22.0)
-            .color(egui::Color32::WHITE),
+            .color(pal.cta_text),
     )
-    .fill(teal())
+    .fill(pal.cta)
     .rounding(egui::Rounding::same(16.0))
-    .min_size(egui::vec2(width, 64.0))
+    .min_size(egui::vec2(width, 68.0))
 }
 
 struct DesktopApp {
@@ -155,6 +192,9 @@ struct DesktopApp {
     details: Vec<String>,
     steps: usize,
     real_clicks: bool,
+    night: bool,
+    /// Amber marks success/value moments only (design rule).
+    success: bool,
 }
 
 impl Default for DesktopApp {
@@ -164,6 +204,8 @@ impl Default for DesktopApp {
             details: Vec::new(),
             steps: 1,
             real_clicks: false,
+            night: false,
+            success: false,
         }
     }
 }
@@ -172,6 +214,21 @@ impl DesktopApp {
     fn set_status(&mut self, message: impl Into<String>) {
         self.status = message.into();
         self.details.clear();
+        self.success = false;
+    }
+
+    fn set_success(&mut self, message: impl Into<String>) {
+        self.status = message.into();
+        self.details.clear();
+        self.success = true;
+    }
+
+    fn palette(&self) -> Palette {
+        if self.night {
+            Palette::dark()
+        } else {
+            Palette::light()
+        }
     }
 
     fn take_picture(&mut self) {
@@ -180,7 +237,7 @@ impl DesktopApp {
             Ok(frame) => {
                 let bmp = open_skydive_capture::frame_to_bmp(&frame);
                 match std::fs::write(SHOT_PATH, &bmp) {
-                    Ok(()) => self.set_status("Picture saved!"),
+                    Ok(()) => self.set_success("Picture saved!"),
                     Err(_) => self.set_status(OOPS),
                 }
             }
@@ -204,9 +261,9 @@ impl DesktopApp {
         match store.record_run(&record) {
             Ok(()) => {
                 if self.real_clicks && !live {
-                    self.set_status("All done! Real clicks are not on this computer yet.");
+                    self.set_success("All done! Real clicks are not on this computer yet.");
                 } else {
-                    self.set_status("All done!");
+                    self.set_success("All done!");
                 }
             }
             Err(_) => self.set_status(OOPS),
@@ -221,6 +278,7 @@ impl DesktopApp {
                     let (count, labels) = screen_summary(&nodes);
                     self.status = format!("I can see {count} things");
                     self.details = labels;
+                    self.success = false;
                 }
                 Err(_) => self.set_status(OOPS),
             }
@@ -241,6 +299,7 @@ impl DesktopApp {
                 } else {
                     self.status = "Here's what happened!".to_string();
                     self.details = lines;
+                    self.success = false;
                 }
             }
             Err(_) => self.set_status(OOPS),
@@ -250,8 +309,9 @@ impl DesktopApp {
 
 impl eframe::App for DesktopApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let pal = self.palette();
         egui::CentralPanel::default()
-            .frame(egui::Frame::default().fill(egui::Color32::from_rgb(0xFA, 0xFA, 0xF8)))
+            .frame(egui::Frame::default().fill(pal.bg))
             .show(ctx, |ui| {
                 let available = ui.available_width();
                 let width = available.min(520.0);
@@ -261,63 +321,104 @@ impl eframe::App for DesktopApp {
                     ui.vertical(|ui| {
                         ui.set_max_width(width);
                         ui.set_min_width(width);
-                        ui.add_space(28.0);
+                        ui.add_space(36.0);
                         ui.vertical_centered(|ui| {
                             ui.label(
                                 egui::RichText::new("Open Skydive")
                                     .size(34.0)
                                     .strong()
-                                    .color(egui::Color32::from_rgb(0x1F, 0x29, 0x37)),
+                                    .color(pal.text),
                             );
-                            ui.add_space(8.0);
+                            ui.add_space(10.0);
                             ui.label(
                                 egui::RichText::new("Your computer helper")
                                     .size(20.0)
-                                    .color(egui::Color32::from_rgb(0x5B, 0x6B, 0x67)),
+                                    .color(pal.secondary),
+                            );
+                        });
+                        ui.add_space(16.0);
+                        ui.horizontal(|ui| {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let night_label = if self.night {
+                                        "Night: on"
+                                    } else {
+                                        "Night: off"
+                                    };
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                egui::RichText::new(night_label)
+                                                    .size(15.0)
+                                                    .color(pal.secondary),
+                                            )
+                                            .fill(pal.surface)
+                                            .rounding(egui::Rounding::same(12.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.night = !self.night;
+                                    }
+                                },
                             );
                         });
                         ui.add_space(20.0);
                         egui::Frame::default()
-                            .fill(egui::Color32::from_rgb(0xEE, 0xF4, 0xF2))
+                            .fill(pal.surface)
                             .rounding(egui::Rounding::same(16.0))
-                            .inner_margin(egui::Margin::same(16.0))
+                            .inner_margin(egui::Margin::same(20.0))
                             .show(ui, |ui| {
-                                ui.label(
-                                    egui::RichText::new(self.status.clone())
-                                        .size(20.0)
-                                        .color(egui::Color32::from_rgb(0x1F, 0x29, 0x37)),
-                                );
+                                ui.horizontal(|ui| {
+                                    if self.success {
+                                        ui.label(
+                                            egui::RichText::new("★").size(20.0).color(WARM_AMBER),
+                                        );
+                                        ui.add_space(6.0);
+                                    }
+                                    ui.label(
+                                        egui::RichText::new(self.status.clone())
+                                            .size(20.0)
+                                            .color(pal.text),
+                                    );
+                                });
                                 for line in &self.details {
-                                    ui.add_space(6.0);
+                                    ui.add_space(8.0);
                                     ui.label(
                                         egui::RichText::new(line.as_str())
                                             .size(15.0)
-                                            .color(egui::Color32::from_rgb(0x5B, 0x6B, 0x67)),
+                                            .color(pal.secondary),
                                     );
                                 }
                             });
-                        ui.add_space(20.0);
-                        if ui.add(big_button("Take a picture", width)).clicked() {
+                        ui.add_space(26.0);
+                        if ui.add(big_button("Take a picture", width, pal)).clicked() {
                             self.take_picture();
                         }
-                        ui.add_space(14.0);
-                        if ui.add(big_button("Do the demo", width)).clicked() {
+                        ui.add_space(18.0);
+                        if ui.add(big_button("Do the demo", width, pal)).clicked() {
                             self.do_demo();
                         }
-                        ui.add_space(14.0);
-                        if ui.add(big_button("What's on screen?", width)).clicked() {
+                        ui.add_space(18.0);
+                        if ui
+                            .add(big_button("What's on screen?", width, pal))
+                            .clicked()
+                        {
                             self.show_screen();
                         }
-                        ui.add_space(14.0);
-                        if ui.add(big_button("Show what happened", width)).clicked() {
+                        ui.add_space(18.0);
+                        if ui
+                            .add(big_button("Show what happened", width, pal))
+                            .clicked()
+                        {
                             self.show_history();
                         }
-                        ui.add_space(24.0);
+                        ui.add_space(32.0);
                         ui.vertical_centered(|ui| {
                             ui.label(
                                 egui::RichText::new("How many times?")
                                     .size(20.0)
-                                    .color(egui::Color32::from_rgb(0x1F, 0x29, 0x37)),
+                                    .color(pal.text),
                             );
                             ui.add_space(10.0);
                             ui.horizontal(|ui| {
@@ -326,9 +427,12 @@ impl eframe::App for DesktopApp {
                                 ui.add_space(inset);
                                 if ui
                                     .add(
-                                        egui::Button::new(egui::RichText::new("[-]").size(22.0))
-                                            .rounding(egui::Rounding::same(16.0))
-                                            .min_size(egui::vec2(52.0, 48.0)),
+                                        egui::Button::new(
+                                            egui::RichText::new("[-]").size(22.0).color(pal.text),
+                                        )
+                                        .fill(pal.surface)
+                                        .rounding(egui::Rounding::same(16.0))
+                                        .min_size(egui::vec2(52.0, 48.0)),
                                     )
                                     .clicked()
                                 {
@@ -339,14 +443,17 @@ impl eframe::App for DesktopApp {
                                     egui::RichText::new(self.steps.to_string())
                                         .size(28.0)
                                         .strong()
-                                        .color(egui::Color32::from_rgb(0x1F, 0x29, 0x37)),
+                                        .color(pal.text),
                                 );
                                 ui.add_space(12.0);
                                 if ui
                                     .add(
-                                        egui::Button::new(egui::RichText::new("[+]").size(22.0))
-                                            .rounding(egui::Rounding::same(16.0))
-                                            .min_size(egui::vec2(52.0, 48.0)),
+                                        egui::Button::new(
+                                            egui::RichText::new("[+]").size(22.0).color(pal.text),
+                                        )
+                                        .fill(pal.surface)
+                                        .rounding(egui::Rounding::same(16.0))
+                                        .min_size(egui::vec2(52.0, 48.0)),
                                     )
                                     .clicked()
                                 {
@@ -354,11 +461,13 @@ impl eframe::App for DesktopApp {
                                 }
                             });
                         });
-                        ui.add_space(28.0);
+                        ui.add_space(36.0);
                         ui.horizontal(|ui| {
                             ui.add(egui::Checkbox::new(
                                 &mut self.real_clicks,
-                                egui::RichText::new("Grown-up switch: real clicks").size(20.0),
+                                egui::RichText::new("Grown-up switch: real clicks")
+                                    .size(20.0)
+                                    .color(pal.text),
                             ));
                         });
                         if self.real_clicks {
@@ -576,6 +685,25 @@ mod tests {
         assert_eq!(labels.len(), 8);
         assert_eq!(labels[0], "Item0");
         assert_eq!(labels[7], "Item7");
+    }
+
+    #[test]
+    fn palette_matches_design_system() {
+        let l = Palette::light();
+        assert_eq!(l.bg, egui::Color32::from_rgb(0xF7, 0xF6, 0xF2)); // Warm Paper
+        assert_eq!(l.surface, egui::Color32::from_rgb(0xEB, 0xF0, 0xEC)); // Soft Mist
+        assert_eq!(l.cta, egui::Color32::from_rgb(0x2D, 0x4C, 0x45)); // Deep Sage
+        assert_eq!(l.text, egui::Color32::from_rgb(0x1E, 0x24, 0x21)); // Charcoal
+        assert_eq!(l.secondary, egui::Color32::from_rgb(0x5C, 0x66, 0x61)); // Slate
+        assert_eq!(WARM_AMBER, egui::Color32::from_rgb(0xC4, 0x8B, 0x5C));
+        let d = Palette::dark();
+        assert_eq!(d.bg, egui::Color32::from_rgb(0x12, 0x17, 0x15));
+        assert_eq!(d.surface, egui::Color32::from_rgb(0x1B, 0x23, 0x20));
+        assert_eq!(d.cta, egui::Color32::from_rgb(0x6F, 0xA1, 0x94));
+        assert_eq!(d.text, egui::Color32::from_rgb(0xED, 0xEF, 0xEB));
+        // never pure white on pure black
+        assert_ne!(l.bg, egui::Color32::WHITE);
+        assert_ne!(d.bg, egui::Color32::BLACK);
     }
 
     #[test]
