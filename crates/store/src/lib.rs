@@ -62,6 +62,26 @@ fn db_path_for(notes: &Path) -> PathBuf {
     notes.with_extension("db")
 }
 
+/// Owner-only file perms on Unix (notes/db hold task text). No-op elsewhere
+/// (Windows profile ACLs already restrict to the user by default).
+fn restrict_perms_unix(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+fn is_symlink(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
 fn i64_to_u32(v: i64) -> u32 {
     if v < 0 {
         0
@@ -90,19 +110,26 @@ impl Store {
 
     fn open_db(notes: &Path) -> Option<(Option<Connection>, BinaryHeap<Queued>, u64)> {
         let db_path = db_path_for(notes);
+        // Refuse a planted symlink at the db path (would redirect writes).
+        if is_symlink(&db_path) {
+            return None;
+        }
         if let Some(par) = db_path.parent() {
             if !par.as_os_str().is_empty() {
                 std::fs::create_dir_all(par).ok()?;
             }
         }
         let conn = Connection::open(&db_path).ok()?;
+        restrict_perms_unix(&db_path);
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS tasks(seq INTEGER PRIMARY KEY AUTOINCREMENT, priority INTEGER NOT NULL, title TEXT NOT NULL);\
              CREATE TABLE IF NOT EXISTS runs(id INTEGER PRIMARY KEY AUTOINCREMENT, ts_unix INTEGER NOT NULL, task TEXT NOT NULL, allowed INTEGER NOT NULL, confirmed INTEGER NOT NULL, blocked INTEGER NOT NULL, errors INTEGER NOT NULL, live INTEGER NOT NULL);",
         )
         .ok()?;
         let mut stmt = conn
-            .prepare("SELECT seq, priority, title FROM tasks ORDER BY priority ASC, seq ASC")
+            .prepare(
+                "SELECT seq, priority, title FROM tasks ORDER BY priority ASC, seq ASC LIMIT 10000",
+            )
             .ok()?;
         let rows = stmt
             .query_map([], |row| {
@@ -204,6 +231,9 @@ impl Store {
     }
     pub fn history(&self, limit: usize) -> Result<Vec<RunRecord>, String> {
         let conn = self.conn.as_ref().ok_or("store: no db connection")?;
+        // Clamp before the i64 cast: an unbounded `as i64` could wrap
+        // negative (SQLite LIMIT -1 = unlimited).
+        let limit = limit.min(10_000);
         let mut stmt = conn
             .prepare(
                 "SELECT ts_unix, task, allowed, confirmed, blocked, errors, live FROM runs ORDER BY id DESC LIMIT ?1",
@@ -236,6 +266,9 @@ impl Store {
     }
     pub fn append_note(&self, line: &str) -> Result<(), String> {
         let p = self.notes_path.clone().ok_or("no notes path")?;
+        if is_symlink(&p) {
+            return Err("store: refusing symlinked notes path".to_string());
+        }
         if let Some(par) = p.parent() {
             if !par.as_os_str().is_empty() {
                 std::fs::create_dir_all(par).map_err(|e| e.to_string())?;
@@ -251,6 +284,7 @@ impl Store {
             .append(true)
             .open(&p)
             .map_err(|e| e.to_string())?;
+        restrict_perms_unix(&p);
         writeln!(f, "- {sanitized}").map_err(|e| e.to_string())
     }
     pub fn read_notes(&self) -> String {

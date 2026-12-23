@@ -624,7 +624,7 @@ fn parse_history_args(args: &[String]) -> Result<HistoryOpts, i32> {
                 }
             };
             match v.parse::<usize>() {
-                Ok(n) => opts.limit = n,
+                Ok(n) => opts.limit = n.min(10_000),
                 Err(_) => return Err(usage_err(&format!("usage: --limit bad n: {v}"))),
             }
         } else {
