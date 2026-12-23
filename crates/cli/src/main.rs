@@ -116,15 +116,25 @@ fn provider_summary() -> Vec<String> {
     summarize_vars(|k| std::env::var(k).ok())
 }
 
+/// App context = root node name (snapshot stamps the foreground window
+/// title there on Windows), so guardrail deny/allow app lists can engage.
+fn root_app(nodes: &[A11yNode]) -> String {
+    nodes
+        .first()
+        .and_then(|n| n.name.clone())
+        .unwrap_or_default()
+}
+
 fn ctx_for(action: &Action, nodes: &[A11yNode]) -> Ctx {
     let mut flat: Vec<&A11yNode> = Vec::new();
     open_skydive_a11y::flatten(nodes, &mut flat);
+    let app = root_app(nodes);
     if let Some(id) = &action.target_id {
         if let Some(n) = flat.iter().find(|n| &n.id == id) {
             return Ctx {
                 target_label: n.name.clone().unwrap_or_else(|| n.role.clone()),
                 target_secure: n.secure,
-                app: String::new(),
+                app: app.clone(),
                 ..Default::default()
             };
         }
@@ -145,12 +155,15 @@ fn ctx_for(action: &Action, nodes: &[A11yNode]) -> Ctx {
             return Ctx {
                 target_label: n.name.clone().unwrap_or_else(|| n.role.clone()),
                 target_secure: n.secure,
-                app: String::new(),
+                app: app.clone(),
                 ..Default::default()
             };
         }
     }
-    Ctx::default()
+    Ctx {
+        app,
+        ..Default::default()
+    }
 }
 
 fn print_provider_summary() {
@@ -497,6 +510,35 @@ fn parse_run_args(args: &[String]) -> Result<RunOpts, i32> {
     Ok(opts)
 }
 
+/// Hard-stop watcher (Windows): polls Esc via GetAsyncKeyState and feeds
+/// edges into Guardrails::on_escape (Esc+Esc within 500ms aborts). Returns
+/// a stop flag; dropping/setting it ends the poll thread. Non-Windows: no-op.
+fn spawn_escape_watcher(guard: Arc<Guardrails>) -> Arc<std::sync::atomic::AtomicBool> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let stop = Arc::new(AtomicBool::new(false));
+    #[cfg(windows)]
+    {
+        let stop2 = stop.clone();
+        std::thread::spawn(move || {
+            use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+            let mut was_down = false;
+            while !stop2.load(Ordering::SeqCst) {
+                let down = unsafe { GetAsyncKeyState(0x1B) } as u16 & 0x8000 != 0;
+                if down && !was_down {
+                    guard.on_escape(std::time::Instant::now());
+                }
+                was_down = down;
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        });
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = guard;
+    }
+    stop
+}
+
 fn snapshot_nodes() -> Vec<A11yNode> {
     #[cfg(windows)]
     {
@@ -789,6 +831,11 @@ fn run_cmd(args: &[String]) -> i32 {
 
     // [guard]
     let guard = Arc::new(Guardrails::new(policy));
+    let esc_stop = if live {
+        Some(spawn_escape_watcher(guard.clone()))
+    } else {
+        None
+    };
     let mode = if live { "live" } else { "dry-run" };
     macro_rules! dispatch_all {
         ($inner:expr, $acts:expr, $nodes:expr, $tag:expr, $prefetch:expr) => {{
@@ -952,6 +999,9 @@ fn run_cmd(args: &[String]) -> i32 {
     #[cfg(windows)]
     if let Some(o) = &mut win_overlay {
         o.push(OverlayEvent::Stop);
+    }
+    if let Some(s) = &esc_stop {
+        s.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     // [store]
@@ -1519,6 +1569,7 @@ fn serve_cmd(args: &[String]) -> i32 {
                 opts.live
             );
             if opts.live {
+                let _esc_stop = spawn_escape_watcher(guard.clone());
                 let mut g = GuardedActuator::new(WinSendInput::new(), guard, Ctx::default());
                 return serve_loop_pipe(unix_path, &mut g, &sec);
             }
@@ -1594,6 +1645,7 @@ fn serve_cmd(args: &[String]) -> i32 {
     if opts.live {
         #[cfg(windows)]
         {
+            let _esc_stop = spawn_escape_watcher(guard.clone());
             let mut g = GuardedActuator::new(WinSendInput::new(), guard, Ctx::default());
             serve_loop(listener, &mut g, &sec)
         }
@@ -1723,7 +1775,7 @@ mod tests {
         let ctx = ctx_for(&a, &[root]);
         assert_eq!(ctx.target_label, "Pay");
         assert!(ctx.target_secure);
-        assert_eq!(ctx.app, "");
+        assert_eq!(ctx.app, "Root"); // root name = app context (foreground title on Windows)
     }
 
     #[test]

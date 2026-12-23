@@ -97,6 +97,29 @@ mod win {
         UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId, UIA_CONTROLTYPE_ID,
         UIA_PATTERN_ID,
     };
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW};
+
+    fn foreground_title() -> Option<String> {
+        unsafe {
+            let hwnd = GetForegroundWindow();
+            if hwnd.is_invalid() {
+                return None;
+            }
+            let mut buf = [0u16; 512];
+            let len = GetWindowTextW(hwnd, &mut buf);
+            if len <= 0 {
+                return None;
+            }
+            let s = String::from_utf16_lossy(&buf[..len as usize])
+                .trim()
+                .to_string();
+            if s.is_empty() {
+                None
+            } else {
+                Some(s)
+            }
+        }
+    }
 
     fn role_for(ct: UIA_CONTROLTYPE_ID) -> String {
         // windows 0.58 has no CurrentControlTypeName(); map the control-type id
@@ -169,8 +192,13 @@ mod win {
                 .RawViewWalker()
                 .map_err(|e| format!("RawViewWalker failed: {e}"))?;
             let counter = Cell::new(0usize);
-            let node = walk(&root, &walker, "0".to_string(), 0, &counter)
+            let mut node = walk(&root, &walker, "0".to_string(), 0, &counter)
                 .map_err(|e| format!("UIA walk failed: {e}"))?;
+            // Root name := foreground window title (app context for
+            // guardrail deny/allow lists; the UIA root is usually unnamed).
+            if let Some(title) = foreground_title() {
+                node.name = Some(title);
+            }
             Ok(vec![node])
         }
     }
