@@ -11,7 +11,7 @@ name = "open-skydive-desktop"
 path = "src/main.rs"
 
 [dependencies]
-eframe = { version = "0.30", default-features = false, features = ["glow", "default_fonts"] }
+eframe = { version = "0.30", default-features = false, features = ["glow", "default_fonts", "wayland", "x11"] }
 open-skydive-a11y = { path = "../a11y" }
 open-skydive-actuator = { path = "../actuator" }
 open-skydive-capture = { path = "../capture" }
