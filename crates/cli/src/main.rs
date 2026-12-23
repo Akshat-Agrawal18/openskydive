@@ -1378,6 +1378,17 @@ fn serve_loop_pipe<A: Actuator>(label: &str, guarded: &mut GuardedActuator<A>, c
     }
 }
 
+/// Loopback check for serve binds. SocketAddr parse covers numeric forms;
+/// `localhost`/127.* prefixes cover the common named case. DNS names are
+/// deliberately NOT resolved (treat unresolved as non-loopback = safer).
+fn addr_is_loopback(addr: &str) -> bool {
+    if let Ok(sa) = addr.parse::<std::net::SocketAddr>() {
+        return sa.ip().is_loopback();
+    }
+    let host = addr.rsplit_once(':').map(|(h, _)| h).unwrap_or(addr);
+    host == "localhost" || host.starts_with("127.") || host == "[::1]"
+}
+
 fn serve_cmd(args: &[String]) -> i32 {
     let opts = match parse_serve_args(args) {
         Ok(o) => o,
@@ -1435,6 +1446,15 @@ fn serve_cmd(args: &[String]) -> i32 {
             eprintln!("[serve] --unix unsupported on this platform");
             return 1;
         }
+    }
+    if opts.live && !addr_is_loopback(&opts.addr) {
+        // Real input must never be network-triggerable: a LAN client could
+        // otherwise send {"confirmed":true} lines and drive the machine.
+        eprintln!(
+            "[serve] refusing --live on non-loopback addr {} (use 127.0.0.1:... or --unix)",
+            opts.addr
+        );
+        return 1;
     }
     let listener = match std::net::TcpListener::bind(&opts.addr) {
         Ok(l) => l,
@@ -1739,6 +1759,20 @@ mod tests {
     }
     fn parse_resp(s: &str) -> ActionResponse {
         serde_json::from_str(s).expect("response json")
+    }
+
+    #[test]
+    fn addr_is_loopback_cases() {
+        assert!(addr_is_loopback("127.0.0.1:4319"));
+        assert!(addr_is_loopback("127.0.0.2:4319"));
+        assert!(addr_is_loopback("[::1]:4319"));
+        assert!(addr_is_loopback("localhost:4319"));
+        assert!(!addr_is_loopback("0.0.0.0:4319"));
+        assert!(!addr_is_loopback("[::]:4319"));
+        assert!(!addr_is_loopback("192.168.1.5:4319"));
+        assert!(!addr_is_loopback("10.0.0.1:4319"));
+        assert!(!addr_is_loopback("example.com:4319"));
+        assert!(!addr_is_loopback("garbage"));
     }
 
     #[test]
