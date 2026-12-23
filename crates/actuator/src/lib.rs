@@ -260,6 +260,18 @@ mod win {
     fn need(v: Option<f64>, label: &str) -> Result<f64, String> {
         v.ok_or_else(|| format!("missing {label}"))
     }
+    /// Send a batch; on partial failure, best-effort send the release
+    /// inputs (key-ups / mouse-up) so no modifier or button stays stuck
+    /// system-wide. Cleanup result is intentionally ignored.
+    fn send_or_cleanup(inputs: &[INPUT], cleanup: &[INPUT]) -> Result<(), String> {
+        match send(inputs) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let _ = send(cleanup);
+                Err(e)
+            }
+        }
+    }
 
     impl Actuator for WinSendInput {
         fn dispatch(&mut self, a: &Action) -> Result<(), String> {
@@ -283,7 +295,8 @@ mod win {
                         mouse(nx, ny, MOUSEEVENTF_LEFTDOWN | MOUSEEVENTF_ABSOLUTE, 0),
                         mouse(nx, ny, MOUSEEVENTF_LEFTUP | MOUSEEVENTF_ABSOLUTE, 0),
                     ];
-                    send(&inputs)
+                    let cleanup = vec![mouse(nx, ny, MOUSEEVENTF_LEFTUP | MOUSEEVENTF_ABSOLUTE, 0)];
+                    send_or_cleanup(&inputs, &cleanup)
                 }
                 Verb::Move => {
                     let x = need(a.x, "x for Move")?;
@@ -309,7 +322,13 @@ mod win {
                         mouse(nx2, ny2, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, 0),
                         mouse(nx2, ny2, MOUSEEVENTF_LEFTUP | MOUSEEVENTF_ABSOLUTE, 0),
                     ];
-                    send(&inputs)
+                    let cleanup = vec![mouse(
+                        nx2,
+                        ny2,
+                        MOUSEEVENTF_LEFTUP | MOUSEEVENTF_ABSOLUTE,
+                        0,
+                    )];
+                    send_or_cleanup(&inputs, &cleanup)
                 }
                 Verb::Scroll => {
                     let d = a.ms.unwrap_or(120).min(1200) as i32;
@@ -348,7 +367,10 @@ mod win {
                         .first()
                         .ok_or_else(|| "missing keys for Press".to_string())?;
                     let vk = vk_for(k).ok_or_else(|| format!("unknown key: {k}"))?;
-                    send(&[key(vk, 0, Default::default()), key(vk, 0, KEYEVENTF_KEYUP)])
+                    send_or_cleanup(
+                        &[key(vk, 0, Default::default()), key(vk, 0, KEYEVENTF_KEYUP)],
+                        &[key(vk, 0, KEYEVENTF_KEYUP)],
+                    )
                 }
                 Verb::Hotkey => {
                     if a.keys.is_empty() {
@@ -365,7 +387,12 @@ mod win {
                     for &vk in vks.iter().rev() {
                         inputs.push(key(vk, 0, KEYEVENTF_KEYUP));
                     }
-                    send(&inputs)
+                    let cleanup: Vec<INPUT> = vks
+                        .iter()
+                        .rev()
+                        .map(|&vk| key(vk, 0, KEYEVENTF_KEYUP))
+                        .collect();
+                    send_or_cleanup(&inputs, &cleanup)
                 }
                 v => Err(format!("unsupported verb in actuator: {:?}", v)),
             }
