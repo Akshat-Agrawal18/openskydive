@@ -64,6 +64,28 @@ impl Action {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        // Bounds first: untrusted wire/provider input must not smuggle
+        // unbounded text, key lists, or absurd coordinates.
+        if let Some(t) = &self.text {
+            if t.chars().count() > 10_000 {
+                return Err("text exceeds 10000 characters".to_string());
+            }
+        }
+        if self.keys.len() > 8 {
+            return Err(format!("keys exceeds 8 entries (got {})", self.keys.len()));
+        }
+        if self
+            .keys
+            .iter()
+            .any(|k| k.is_empty() || k.chars().count() > 32)
+        {
+            return Err("keys entries must be 1..32 chars".to_string());
+        }
+        if let Some(id) = &self.target_id {
+            if id.chars().count() > 128 {
+                return Err("target_id exceeds 128 characters".to_string());
+            }
+        }
         for (name, v) in [
             ("x", self.x),
             ("y", self.y),
@@ -73,6 +95,9 @@ impl Action {
             if let Some(v) = v {
                 if !v.is_finite() {
                     return Err(format!("{name} must be finite (got {v})"));
+                }
+                if v.abs() > 32_768.0 {
+                    return Err(format!("{name} out of sane range (got {v})"));
                 }
             }
         }
@@ -121,6 +146,19 @@ impl Action {
             }
             Verb::Press if self.keys.is_empty() => {
                 return Err("press: keys must be non-empty".to_string());
+            }
+            Verb::Move => {
+                if self.x.is_none() || self.y.is_none() {
+                    return Err("move: missing x/y coordinate".to_string());
+                }
+            }
+            Verb::Scroll => {
+                if self.x.is_none() || self.y.is_none() {
+                    return Err("scroll: missing x/y coordinate".to_string());
+                }
+            }
+            Verb::Launch if self.text.as_deref().is_none_or(|t| t.is_empty()) => {
+                return Err("launch: text (target) is required".to_string());
             }
             _ => {}
         }
@@ -192,15 +230,38 @@ pub struct A11yNode {
     pub children: Vec<A11yNode>,
 }
 impl A11yNode {
+    /// Iterative search with a depth cap: trees come from untrusted apps,
+    /// a pathological nest must not overflow the stack.
     pub fn find_by_id(&self, id: &str) -> Option<&A11yNode> {
-        if self.id == id {
-            return Some(self);
+        const MAX_DEPTH: usize = 64;
+        let mut stack: Vec<(&A11yNode, usize)> = vec![(self, 0)];
+        while let Some((node, depth)) = stack.pop() {
+            if node.id == id {
+                return Some(node);
+            }
+            if depth < MAX_DEPTH {
+                for c in node.children.iter().rev() {
+                    stack.push((c, depth + 1));
+                }
+            }
         }
-        self.children.iter().find_map(|c| c.find_by_id(id))
+        None
     }
 
     pub fn subtree_has_secure(&self) -> bool {
-        self.secure || self.children.iter().any(|c| c.subtree_has_secure())
+        const MAX_DEPTH: usize = 64;
+        let mut stack: Vec<(&A11yNode, usize)> = vec![(self, 0)];
+        while let Some((node, depth)) = stack.pop() {
+            if node.secure {
+                return true;
+            }
+            if depth < MAX_DEPTH {
+                for c in node.children.iter().rev() {
+                    stack.push((c, depth + 1));
+                }
+            }
+        }
+        false
     }
 }
 
@@ -273,18 +334,31 @@ pub struct ActionEnvelope {
     pub action: Action,
     #[serde(default)]
     pub confirmed: bool,
+    /// Optional per-boot serve token (required when serving --live;
+    /// see cli serve_cmd). Never logged. Absent on old clients = None.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
 }
 impl ActionEnvelope {
     pub fn new(action: Action) -> Self {
         Self {
             action,
             confirmed: false,
+            token: None,
         }
     }
     pub fn confirmed(action: Action) -> Self {
         Self {
             action,
             confirmed: true,
+            token: None,
+        }
+    }
+    pub fn with_token(action: Action, token: impl Into<String>) -> Self {
+        Self {
+            action,
+            confirmed: false,
+            token: Some(token.into()),
         }
     }
 }
@@ -404,6 +478,97 @@ mod tests {
         p.text = Some("x".into());
         p.x = Some(f64::INFINITY);
         assert!(p.validate().unwrap_err().contains("finite"));
+    }
+
+    #[test]
+    fn validate_bounds_and_new_required_fields() {
+        // oversized text
+        let mut t = Action::new(Verb::Type);
+        t.text = Some("x".repeat(10_001));
+        assert!(t.validate().unwrap_err().contains("text exceeds"));
+        // too many / too-long keys
+        let mut h = Action::new(Verb::Hotkey);
+        h.keys = (0..9).map(|_| "a".to_string()).collect();
+        assert!(h.validate().unwrap_err().contains("keys exceeds"));
+        let mut h = Action::new(Verb::Hotkey);
+        h.keys = vec!["x".repeat(33)];
+        assert!(h.validate().unwrap_err().contains("1..32"));
+        // absurd coordinate magnitude (finite but out of sane range)
+        assert!(Action::click(1e9, 0.0)
+            .validate()
+            .unwrap_err()
+            .contains("sane range"));
+        // move/scroll/launch now require their payloads
+        assert!(Action::new(Verb::Move)
+            .validate()
+            .unwrap_err()
+            .contains("move"));
+        assert!(Action::new(Verb::Scroll)
+            .validate()
+            .unwrap_err()
+            .contains("scroll"));
+        assert!(Action::new(Verb::Launch)
+            .validate()
+            .unwrap_err()
+            .contains("launch"));
+        let mut m = Action::new(Verb::Move);
+        m.x = Some(1.0);
+        m.y = Some(2.0);
+        assert!(m.validate().is_ok());
+        let mut l = Action::new(Verb::Launch);
+        l.text = Some("notepad".into());
+        assert!(l.validate().is_ok());
+        // oversized target_id
+        let mut c = Action::click(1.0, 1.0);
+        c.target_id = Some("x".repeat(129));
+        assert!(c.validate().unwrap_err().contains("target_id"));
+    }
+
+    #[test]
+    fn envelope_token_roundtrip_and_legacy() {
+        let e = ActionEnvelope::with_token(Action::click(1.0, 2.0), "tok-123");
+        let j = serde_json::to_string(&e).unwrap();
+        assert!(j.contains("tok-123"), "{j}");
+        let back: ActionEnvelope = serde_json::from_str(&j).unwrap();
+        assert_eq!(back.token.as_deref(), Some("tok-123"));
+        // legacy payload without token still parses
+        let legacy: ActionEnvelope =
+            serde_json::from_str(r#"{"action":{"verb":"click","x":1,"y":2}}"#).unwrap();
+        assert!(legacy.token.is_none() && !legacy.confirmed);
+        // token None is omitted on the wire
+        let j2 = serde_json::to_string(&ActionEnvelope::new(Action::click(1.0, 2.0))).unwrap();
+        assert!(!j2.contains("token"), "{j2}");
+    }
+
+    #[test]
+    fn deep_tree_search_is_capped_not_recursive() {
+        // Depth-200 nest: search must terminate (cap 64) without overflow.
+        fn nest(depth: usize) -> A11yNode {
+            let mut n = A11yNode {
+                id: format!("n{depth}"),
+                role: "Pane".into(),
+                name: None,
+                value: None,
+                rect: Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 1.0,
+                    h: 1.0,
+                },
+                enabled: true,
+                secure: false,
+                actions: vec![],
+                children: vec![],
+            };
+            if depth > 0 {
+                n.children = vec![nest(depth - 1)];
+            }
+            n
+        }
+        let root = nest(200);
+        assert!(root.find_by_id("n200").is_some());
+        assert!(root.find_by_id("n0").is_none(), "beyond depth cap");
+        assert!(!root.subtree_has_secure());
     }
 
     #[test]
