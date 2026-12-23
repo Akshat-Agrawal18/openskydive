@@ -8,6 +8,8 @@ on:
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
+permissions:
+  contents: read
 jobs:
   build:
     strategy:
@@ -22,17 +24,21 @@ jobs:
             os: macos-latest
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: ${{ matrix.target }}
-      - run: cargo check --workspace --target ${{ matrix.target }}
-      - run: cargo clippy --workspace --all-targets --target ${{ matrix.target }} -- -D warnings
-      - run: cargo test --workspace --target ${{ matrix.target }}
+      - run: cargo check --locked --workspace --target ${{ matrix.target }}
+      - run: cargo clippy --locked --workspace --all-targets --target ${{ matrix.target }} -- -D warnings
+      - run: cargo test --locked --workspace --target ${{ matrix.target }}
 
   fmt:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - run: cargo fmt --all -- --check
