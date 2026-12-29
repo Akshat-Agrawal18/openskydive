@@ -17,6 +17,8 @@
 
 This is an early version: it can take a picture of your screen, list what is on it and run a small demo.
 
+**Counting users:** the app asks once whether it may count you. If you say yes, once a day it sends a random number and "windows", nothing else. It is off unless you say yes; untick **Count me** to stop, or set `DO_NOT_TRACK=1`.
+
 > **OS computer-use agent in Rust** — screen capture + accessibility tree →
 > API-first LLM brain (**any provider**: OpenAI-compatible / Anthropic /
 > Gemini / Ollama fallback) → synchronous guardrails → dry-run or live input.

@@ -1,6 +1,9 @@
 // Double-clicking the released app opens only its window, no black console box.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod count;
+
+use count::Counter;
 use eframe::egui;
 use open_skydive_actuator::{Actuator, DryRunActuator, GuardedActuator};
 use open_skydive_guardrails::{Ctx, Guardrails};
@@ -198,6 +201,8 @@ struct DesktopApp {
     night: bool,
     /// Amber marks success/value moments only (design rule).
     success: bool,
+    /// Set only in the running app, so tests never touch the saved answer.
+    count: Option<Counter>,
 }
 
 impl Default for DesktopApp {
@@ -209,6 +214,7 @@ impl Default for DesktopApp {
             real_clicks: false,
             night: false,
             success: false,
+            count: None,
         }
     }
 }
@@ -375,9 +381,39 @@ impl eframe::App for DesktopApp {
                                     {
                                         self.night = !self.night;
                                     }
+                                    if let Some(counter) = self.count.as_mut() {
+                                        if let Some(mut on) = counter.choice {
+                                            let label = egui::RichText::new("Count me")
+                                                .size(15.0)
+                                                .color(pal.secondary);
+                                            if ui.checkbox(&mut on, label).changed() {
+                                                counter.set(on);
+                                                counter.count_now();
+                                            }
+                                        }
+                                    }
                                 },
                             );
                         });
+                        if let Some(counter) = self.count.as_mut() {
+                            if counter.choice.is_none() {
+                                ui.add_space(10.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "Count you? Once a day sends a random number, nothing else.",
+                                        )
+                                        .size(15.0)
+                                        .color(pal.text),
+                                    );
+                                    let yes = ui.button("Yes").clicked();
+                                    if yes || ui.button("No").clicked() {
+                                        counter.set(yes);
+                                        counter.count_now();
+                                    }
+                                });
+                            }
+                        }
                         ui.add_space(20.0);
                         egui::Frame::default()
                             .fill(pal.surface)
@@ -510,7 +546,17 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "Open Skydive",
         options,
-        Box::new(|_cc| Ok(Box::new(DesktopApp::default()))),
+        Box::new(|_cc| {
+            let mut app = DesktopApp::default();
+            if std::env::var("DO_NOT_TRACK").map_or(true, |v| v != "1") {
+                let folder =
+                    std::env::var_os("APPDATA").map_or_else(std::env::temp_dir, PathBuf::from);
+                let mut counter = Counter::load(folder.join("OpenSkydive").join("count.txt"));
+                counter.count_now();
+                app.count = Some(counter);
+            }
+            Ok(Box::new(app))
+        }),
     )
 }
 
