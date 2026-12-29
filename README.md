@@ -1,5 +1,7 @@
 # open-skydive
 
+An AI that can click and type on your computer. It only pretends until you allow it. **[See what it does and get it](https://akshat-apps.vercel.app/open-skydive)**
+
 <p align="center">
   <img src="assets/social-preview.svg" alt="open-skydive — OS computer-use agent in Rust: capture, a11y, brain, guardrails, actuator" width="100%">
 </p>
