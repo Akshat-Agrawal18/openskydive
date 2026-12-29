@@ -9,6 +9,14 @@
 ![Rust](https://img.shields.io/badge/rust-stable-orange)
 ![Platforms](https://img.shields.io/badge/platforms-Windows%20native%20%C2%B7%20macOS%2FLinux%20CI-lightgrey)
 
+## Try it (Windows)
+
+1. Download **[OpenSkydive-Windows.exe](https://github.com/Akshat-Agrawal18/openskydive/releases/latest/download/OpenSkydive-Windows.exe)**.
+2. Double-click it. If Windows says it protected your PC, press **More info**, then **Run anyway** (the app has no paid certificate).
+3. Press a big button. It only pretends to click until you turn on the Grown-up switch.
+
+This is an early version: it can take a picture of your screen, list what is on it and run a small demo.
+
 > **OS computer-use agent in Rust** — screen capture + accessibility tree →
 > API-first LLM brain (**any provider**: OpenAI-compatible / Anthropic /
 > Gemini / Ollama fallback) → synchronous guardrails → dry-run or live input.

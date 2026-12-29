@@ -19,3 +19,9 @@ open-skydive-guardrails = { path = "../guardrails" }
 open-skydive-ipc = { path = "../ipc" }
 open-skydive-overlay = { path = "../overlay" }
 open-skydive-store = { path = "../store" }
+
+# Smaller and faster release builds; only the build takes longer.
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

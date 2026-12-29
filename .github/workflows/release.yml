@@ -1,0 +1,63 @@
+# Builds the Windows desktop app and checks that it opens.
+# Nothing is published unless a person presses "Run workflow" on the Actions tab.
+name: installers
+on:
+  workflow_dispatch:
+  push:
+    branches: ['claude/**']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Build
+        shell: pwsh
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static # runs on a new PC with nothing else installed
+        run: |
+          cargo build --release --locked --manifest-path crates/desktop/Cargo.toml --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          New-Item -ItemType Directory out | Out-Null
+          Copy-Item crates\desktop\target\x86_64-pc-windows-msvc\release\open-skydive-desktop.exe out\OpenSkydive-Windows.exe
+          "size: {0:N1} MB" -f ((Get-Item out\OpenSkydive-Windows.exe).Length / 1MB)
+      - name: Open it
+        shell: pwsh
+        continue-on-error: true # build machines have no graphics card
+        run: |
+          $start = Get-Date
+          $p = Start-Process out\OpenSkydive-Windows.exe -PassThru
+          while (-not $p.HasExited -and $p.MainWindowHandle -eq 0 -and ((Get-Date) - $start).TotalSeconds -lt 30) { Start-Sleep -Milliseconds 50; $p.Refresh() }
+          if ($p.HasExited) { "the app closed with code $($p.ExitCode)"; exit 1 }
+          if ($p.MainWindowHandle -eq 0) { "no window after 30 s"; $p.Kill(); exit 1 }
+          "window open in {0:N0} ms" -f ((Get-Date) - $start).TotalMilliseconds
+          $p.Kill()
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: out
+          retention-days: 14
+  release:
+    if: github.event_name == 'workflow_dispatch'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v5
+        with:
+          name: windows
+          path: out
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/desktop/Cargo.toml | head -1)
+          gh release create "desktop-v$v" out/* --target "$GITHUB_SHA" --latest --title "Open Skydive desktop $v" \
+            --notes "Windows: download OpenSkydive-Windows.exe and double-click it. It is not signed with a paid certificate, so press More info, then Run anyway."

@@ -1,3 +1,6 @@
+// Double-clicking the released app opens only its window, no black console box.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 use eframe::egui;
 use open_skydive_actuator::{Actuator, DryRunActuator, GuardedActuator};
 use open_skydive_guardrails::{Ctx, Guardrails};
