@@ -146,7 +146,9 @@ impl Guardrails {
             }
             if (a.verb == Verb::Type || a.verb == Verb::Paste)
                 && collapsed.contains("git push")
-                && collapsed.split(' ').any(|t| t == "-f" || t.starts_with("--force"))
+                && collapsed
+                    .split(' ')
+                    .any(|t| t == "-f" || t.starts_with("--force"))
             {
                 return GuardVerdict::confirm("force-push", "git force-push");
             }
@@ -297,9 +299,9 @@ fn is_destructive(collapsed: &str) -> bool {
     if (has(&["del", "erase", "rd", "rmdir"]) && has(&["/s"]))
         || (has(&["ri"]) && has(&["-r", "-recurse"]))
         || (has(&["find"]) && has(&["-delete"]))
-        || words.windows(2).any(|w| {
-            w[0] == "format" && w[1].len() == 2 && w[1].ends_with(':')
-        })
+        || words
+            .windows(2)
+            .any(|w| w[0] == "format" && w[1].len() == 2 && w[1].ends_with(':'))
     {
         return true;
     }
