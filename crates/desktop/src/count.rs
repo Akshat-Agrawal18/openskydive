@@ -24,7 +24,18 @@ impl Counter {
             Some("no") => Some(false),
             _ => None,
         };
-        let id = lines.next().unwrap_or_default().to_string();
+        // Only accept a well-formed UUID from disk; anything else (edited
+        // file, quotes/newlines) is discarded and regenerated on count.
+        let raw_id = lines.next().unwrap_or_default();
+        let id = if raw_id.len() == 36
+            && raw_id
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() || c == '-')
+        {
+            raw_id.to_string()
+        } else {
+            String::new()
+        };
         let day = lines.next().and_then(|d| d.parse().ok()).unwrap_or(0);
         Self {
             path,
@@ -61,7 +72,10 @@ impl Counter {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs() / 86_400)
             .unwrap_or(0);
-        let do_not_track = std::env::var("DO_NOT_TRACK").is_ok_and(|v| v == "1");
+        // Any DO_NOT_TRACK value opt-outs, except explicit "0"/"".
+        let do_not_track = std::env::var("DO_NOT_TRACK")
+            .map(|v| !v.is_empty() && v != "0")
+            .unwrap_or(false);
         self.count(today, do_not_track, |body| {
             std::thread::spawn(move || post(&body));
         });
@@ -186,6 +200,19 @@ fn post(_body: &str) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_saved_id_is_discarded() {
+        let path = std::env::temp_dir().join(format!("skydive-count-bad-{}", random_uuid()));
+        std::fs::write(&path, "yes\n\"injected\n1\n").unwrap();
+        let mut c = Counter::load(path.clone());
+        assert!(c.id.is_empty(), "non-UUID id must be discarded: {}", c.id);
+        let mut sent = Vec::new();
+        c.count(5, false, |b| sent.push(b));
+        assert_eq!(sent.len(), 1);
+        assert!(!sent[0].contains("injected"));
+        let _ = std::fs::remove_file(path);
+    }
 
     #[test]
     fn counts_once_a_day_and_only_after_a_yes() {
