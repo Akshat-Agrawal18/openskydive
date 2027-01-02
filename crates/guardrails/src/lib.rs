@@ -126,7 +126,12 @@ impl Guardrails {
                 return GuardVerdict::block("deny-domain", "denylisted domain");
             }
         }
-        let collapsed = hay.split_whitespace().collect::<Vec<_>>().join(" ");
+        // Space the pipes out so `x|sh` reads the same as `x | sh`.
+        let collapsed = hay
+            .replace('|', " | ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
         if is_destructive(&collapsed) {
             return GuardVerdict::block("destructive-shell", "destructive command");
         }
@@ -140,7 +145,10 @@ impl Guardrails {
                 return GuardVerdict::confirm("hotkey-risk", "win+r / alt+f4 hotkey");
             }
             if (a.verb == Verb::Type || a.verb == Verb::Paste)
-                && (collapsed.contains("push --force") || collapsed.contains("push -f "))
+                && collapsed.contains("git push")
+                && collapsed
+                    .split(' ')
+                    .any(|t| t == "-f" || t.starts_with("--force"))
             {
                 return GuardVerdict::confirm("force-push", "git force-push");
             }
@@ -259,6 +267,10 @@ fn is_destructive(collapsed: &str) -> bool {
         "invoke-expression",
         "downloadstring",
         "git reset --hard",
+        "git clean -f",
+        "reg delete",
+        "| iex",
+        "shutdown /r",
         ":(){",
     ];
     if PATTERNS.iter().any(|p| collapsed.contains(p)) {
@@ -281,6 +293,18 @@ fn is_destructive(collapsed: &str) -> bool {
     if collapsed.contains("chmod") && collapsed.contains("777") {
         return true;
     }
+    // Windows delete verbs with a recurse flag in any position, and drive formats.
+    let words: Vec<&str> = collapsed.split(' ').collect();
+    let has = |names: &[&str]| words.iter().any(|w| names.contains(w));
+    if (has(&["del", "erase", "rd", "rmdir"]) && has(&["/s"]))
+        || (has(&["ri"]) && has(&["-r", "-recurse"]))
+        || (has(&["find"]) && has(&["-delete"]))
+        || words
+            .windows(2)
+            .any(|w| w[0] == "format" && w[1].len() == 2 && w[1].ends_with(':'))
+    {
+        return true;
+    }
     // Token scan: an `rm` segment whose (single-dash) flags include both
     // `r` and `f` across the following tokens until a shell separator.
     let tokens: Vec<&str> = collapsed.split(' ').filter(|t| !t.is_empty()).collect();
@@ -289,7 +313,6 @@ fn is_destructive(collapsed: &str) -> bool {
             continue;
         }
         let mut has_r = false;
-        let mut has_f = false;
         for flag in &tokens[i + 1..] {
             if matches!(*flag, ";" | "&&" | "||" | "|" | "&") {
                 break;
@@ -309,12 +332,10 @@ fn is_destructive(collapsed: &str) -> bool {
                 if rest.contains('r') {
                     has_r = true;
                 }
-                if rest.contains('f') {
-                    has_f = true;
-                }
             }
         }
-        if has_r && has_f {
+        // Recursive delete is destructive with or without -f.
+        if has_r {
             return true;
         }
     }
