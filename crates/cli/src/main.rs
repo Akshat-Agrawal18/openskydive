@@ -1244,6 +1244,19 @@ struct ServeSecurity {
     token: Option<String>,
 }
 
+/// Thread-per-connection serve state: the guarded actuator is shared
+/// behind a mutex (locked per line, never across network waits).
+type SharedGuarded<A> = Arc<std::sync::Mutex<GuardedActuator<A>>>;
+
+fn lock_guarded<A: Actuator>(
+    m: &SharedGuarded<A>,
+) -> std::sync::MutexGuard<'_, GuardedActuator<A>> {
+    match m.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    }
+}
+
 enum LineRead {
     Line(String),
     TooLarge,
@@ -1290,9 +1303,9 @@ fn read_capped_line<R: std::io::BufRead>(r: &mut R, cap: usize) -> LineRead {
     }
 }
 
-fn handle_conn<A: Actuator>(
+fn handle_conn<A: Actuator + Send + 'static>(
     stream: std::net::TcpStream,
-    guarded: &mut GuardedActuator<A>,
+    guarded: &SharedGuarded<A>,
     sec: &ServeSecurity,
 ) {
     use std::io::{BufReader, Write};
@@ -1328,7 +1341,10 @@ fn handle_conn<A: Actuator>(
                     continue;
                 }
                 lines += 1;
-                let resp = handle_line(t, guarded, &nodes, sec.live, sec.token.as_deref());
+                let resp = {
+                    let mut g = lock_guarded(guarded);
+                    handle_line(t, &mut g, &nodes, sec.live, sec.token.as_deref())
+                };
                 if writeln!(writer, "{resp}").is_err() || writer.flush().is_err() {
                     break;
                 }
@@ -1337,14 +1353,18 @@ fn handle_conn<A: Actuator>(
     }
 }
 
-fn serve_loop<A: Actuator>(
+fn serve_loop<A: Actuator + Send + 'static>(
     listener: std::net::TcpListener,
-    guarded: &mut GuardedActuator<A>,
-    sec: &ServeSecurity,
+    guarded: SharedGuarded<A>,
+    sec: ServeSecurity,
 ) -> i32 {
     for stream in listener.incoming() {
         match stream {
-            Ok(s) => handle_conn(s, guarded, sec),
+            Ok(s) => {
+                let g2 = guarded.clone();
+                let s2 = sec.clone();
+                std::thread::spawn(move || handle_conn(s, &g2, &s2));
+            }
             Err(e) => eprintln!("[serve] accept error: {e}"),
         }
     }
@@ -1374,9 +1394,9 @@ impl DupStream for std::fs::File {
     }
 }
 
-fn handle_conn_stream<A: Actuator, S: DupStream>(
+fn handle_conn_stream<A: Actuator + Send + 'static, S: DupStream + Send + 'static>(
     stream: S,
-    guarded: &mut GuardedActuator<A>,
+    guarded: &SharedGuarded<A>,
     sec: &ServeSecurity,
 ) {
     use std::io::BufReader;
@@ -1409,7 +1429,10 @@ fn handle_conn_stream<A: Actuator, S: DupStream>(
                     continue;
                 }
                 lines += 1;
-                let resp = handle_line(t, guarded, &nodes, sec.live, sec.token.as_deref());
+                let resp = {
+                    let mut g = lock_guarded(guarded);
+                    handle_line(t, &mut g, &nodes, sec.live, sec.token.as_deref())
+                };
                 if writeln!(writer, "{resp}").is_err() || writer.flush().is_err() {
                     break;
                 }
@@ -1419,17 +1442,19 @@ fn handle_conn_stream<A: Actuator, S: DupStream>(
 }
 
 #[cfg(unix)]
-fn serve_loop_unix<A: Actuator>(
+fn serve_loop_unix<A: Actuator + Send + 'static>(
     listener: UnixListener,
-    guarded: &mut GuardedActuator<A>,
-    sec: &ServeSecurity,
+    guarded: SharedGuarded<A>,
+    sec: ServeSecurity,
 ) -> i32 {
     for stream in listener.incoming() {
         match stream {
             Ok(s) => {
                 let _ = s.set_read_timeout(Some(SERVE_IO_TIMEOUT));
                 let _ = s.set_write_timeout(Some(SERVE_IO_TIMEOUT));
-                handle_conn_stream(s, guarded, sec)
+                let g2 = guarded.clone();
+                let s2 = sec.clone();
+                std::thread::spawn(move || handle_conn_stream(s, &g2, &s2));
             }
             Err(e) => eprintln!("[serve] accept error: {e}"),
         }
@@ -1451,10 +1476,10 @@ fn pipe_full_name(label: &str) -> String {
 }
 
 #[cfg(windows)]
-fn serve_loop_pipe<A: Actuator>(
+fn serve_loop_pipe<A: Actuator + Send + 'static>(
     label: &str,
-    guarded: &mut GuardedActuator<A>,
-    sec: &ServeSecurity,
+    guarded: SharedGuarded<A>,
+    sec: ServeSecurity,
 ) -> i32 {
     use std::os::windows::io::FromRawHandle;
     use windows::core::PCWSTR;
@@ -1492,14 +1517,14 @@ fn serve_loop_pipe<A: Actuator>(
         None
     };
     loop {
-        // One instance at a time (sequential accept, like the TCP loop);
-        // the File owns the handle and closing it ends the instance.
+        // Thread-per-instance: a connected client is handed to its own
+        // thread immediately; the File owns the handle in that thread.
         let handle = unsafe {
             CreateNamedPipeW(
                 PCWSTR(wide.as_ptr()),
                 PIPE_ACCESS_DUPLEX,
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-                1,
+                255, // PIPE_UNLIMITED_INSTANCES
                 65536,
                 65536,
                 0,
@@ -1536,7 +1561,9 @@ fn serve_loop_pipe<A: Actuator>(
             }
         }
         let file = unsafe { std::fs::File::from_raw_handle(handle.0 as _) };
-        handle_conn_stream(file, guarded, sec);
+        let g2 = guarded.clone();
+        let s2 = sec.clone();
+        std::thread::spawn(move || handle_conn_stream(file, &g2, &s2));
     }
 }
 
@@ -1610,11 +1637,19 @@ fn serve_cmd(args: &[String]) -> i32 {
             );
             if opts.live {
                 let _esc_stop = spawn_escape_watcher(guard.clone());
-                let mut g = GuardedActuator::new(WinSendInput::new(), guard, Ctx::default());
-                return serve_loop_pipe(unix_path, &mut g, &sec);
+                let shared = Arc::new(std::sync::Mutex::new(GuardedActuator::new(
+                    WinSendInput::new(),
+                    guard,
+                    Ctx::default(),
+                )));
+                return serve_loop_pipe(unix_path, shared, sec);
             }
-            let mut g = GuardedActuator::new(DryRunActuator::default(), guard, Ctx::default());
-            return serve_loop_pipe(unix_path, &mut g, &sec);
+            let shared = Arc::new(std::sync::Mutex::new(GuardedActuator::new(
+                DryRunActuator::default(),
+                guard,
+                Ctx::default(),
+            )));
+            return serve_loop_pipe(unix_path, shared, sec);
         }
         #[cfg(unix)]
         {
@@ -1648,8 +1683,12 @@ fn serve_cmd(args: &[String]) -> i32 {
                 "[serve] listening unix={unix_path} config={path} live={} (NDJSON per line; Ctrl-C to stop)",
                 opts.live
             );
-            let mut g = GuardedActuator::new(DryRunActuator::default(), guard, Ctx::default());
-            return serve_loop_unix(listener, &mut g, &sec);
+            let shared = Arc::new(std::sync::Mutex::new(GuardedActuator::new(
+                DryRunActuator::default(),
+                guard,
+                Ctx::default(),
+            )));
+            return serve_loop_unix(listener, shared, sec);
         }
         #[cfg(not(any(windows, unix)))]
         {
@@ -1687,8 +1726,12 @@ fn serve_cmd(args: &[String]) -> i32 {
         #[cfg(windows)]
         {
             let _esc_stop = spawn_escape_watcher(guard.clone());
-            let mut g = GuardedActuator::new(WinSendInput::new(), guard, Ctx::default());
-            serve_loop(listener, &mut g, &sec)
+            let shared = Arc::new(std::sync::Mutex::new(GuardedActuator::new(
+                WinSendInput::new(),
+                guard,
+                Ctx::default(),
+            )));
+            serve_loop(listener, shared, sec)
         }
         #[cfg(not(windows))]
         {
@@ -1696,8 +1739,12 @@ fn serve_cmd(args: &[String]) -> i32 {
             1
         }
     } else {
-        let mut g = GuardedActuator::new(DryRunActuator::default(), guard, Ctx::default());
-        serve_loop(listener, &mut g, &sec)
+        let shared = Arc::new(std::sync::Mutex::new(GuardedActuator::new(
+            DryRunActuator::default(),
+            guard,
+            Ctx::default(),
+        )));
+        serve_loop(listener, shared, sec)
     }
 }
 
